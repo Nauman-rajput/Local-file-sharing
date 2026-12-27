@@ -1,0 +1,63 @@
+# Security Policy
+
+LocalDrop Rust takes local-network security and user privacy seriously. Please read this policy before reporting a vulnerability or deploying the server on a shared network.
+
+## Supported Versions
+
+Only the latest release on the `main` branch receives security updates and fixes.
+
+| Version | Supported |
+| :--- | :--- |
+| `1.x` (`main`) | ✅ Supported |
+| `< 1.0` | ❌ Unsupported |
+
+## Reporting a Vulnerability
+
+> [!CAUTION]
+> **Please do NOT report active security vulnerabilities via public GitHub issues or pull requests.**
+
+Report security issues privately using either of these channels:
+
+1. **GitHub Private Security Advisory (Preferred):**
+   [Open a private advisory](https://github.com/Nauman-rajput/Local-file-sharing/security/advisories/new)
+2. **Email:**
+   `muhammadnumaan8@gmail.com` (subject: `[SECURITY] LocalDrop Rust — <short summary>`)
+
+When submitting a report, please include:
+- A clear description of the vulnerability and its potential impact.
+- Step-by-step reproduction instructions (or a minimal proof of concept).
+- Affected endpoint(s), file path(s), or module(s) (e.g., `src/security.rs`, `src/devices.rs`, `src/main.rs`).
+- Expected vs. actual behavior, plus your OS / Rust / browser versions.
+
+### Response Target
+- **Initial acknowledgement:** within **72 hours**.
+- **Triage & fix plan:** shared privately as soon as the issue is reproduced.
+- **Disclosure:** coordinated after a patch is committed and pushed to `main`.
+
+## Security Scope & Threat Model
+
+### In Scope
+- Authentication bypass or weak credential handling (`src/devices.rs`, `src/security.rs`).
+- Session hijacking, cookie fixation, or IP-binding bypass.
+- Privilege escalation from a remote LAN identity (`LD-XXXX`) to Host `ADMIN` or unauthorized All-Storage access.
+- Peer consent bypass (accepting/forging transfers without recipient session approval).
+- Path traversal or arbitrary file read/write/delete outside authorized storage roots.
+- CSRF, XSS, or Content-Security-Policy (CSP) bypasses in the web UI or API middleware.
+- Denial of service or bypass of brute-force lockouts / DM rate limits.
+- Leakage of private message payloads, password hashes/salts, or other devices' private data via API or SSE.
+
+### Out of Scope
+- Exposing port `8080` directly to the public WAN/internet via port forwarding without a TLS reverse proxy or VPN (unsupported deployment model).
+- Attacks requiring physical access or existing Administrator/SYSTEM privileges on the host machine running `localdrop.exe`.
+- Vulnerabilities in third-party browsers or operating systems outside LocalDrop Rust's control.
+
+## Deployment & Hardening Requirements
+
+To run LocalDrop Rust safely:
+
+1. **Restrict Firewall Access to LAN Only:** Run [`allow-firewall.bat`](allow-firewall.bat) as Administrator so inbound rules apply strictly to `remoteip=LocalSubnet` — never open port `8080` to `Any` or forward it on your router.
+2. **Use Trusted Networks (or Encrypt Traffic):** LocalDrop Rust serves plain HTTP for frictionless LAN/QR pairing. On untrusted or shared Wi-Fi networks, wrap it behind an **HTTPS/TLS reverse proxy** (e.g., Caddy/Nginx) or a private **WireGuard/VPN** tunnel.
+3. **Gate New Devices:** Enable `LOCALDROP_PIN` (4–8 digits) or turn on **Require Approval** in the Laptop Security Center when sharing a network with guests.
+4. **Keep Safe Defaults Enabled:** Leave `protect_delete` enabled unless LAN clients explicitly require delete/rename permissions.
+5. **Protect Runtime Data:** Never commit `.localdrop_*.json`, `.localdrop_*.jsonl`, `*.bak`, or storage folders (`Received/`, `Shared/`, `Personal/`, `Devices/`, `Profile/`) to version control. They are excluded via [`.gitignore`](.gitignore).
+6. **Rotate Shared Passwords:** Changing a device password automatically revokes all other active sessions bound to that Device ID.

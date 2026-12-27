@@ -2,6 +2,8 @@
 name = "localdrop"
 version = "1.0.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Nauman-rajput/Local-file-sharing"
 description = "High-speed local IP file sharing platform (Laptop <-> Mobile) written in Rust"
 
 [dependencies]

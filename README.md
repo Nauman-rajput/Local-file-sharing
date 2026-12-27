@@ -9,6 +9,7 @@
 [![Tokio](https://img.shields.io/badge/Tokio-1.x_Async-0a7d58)](https://tokio.rs/)
 [![Local-First](https://img.shields.io/badge/Architecture-Zero_Cloud_%7C_LAN_Only-1d4ed8)](#security-architecture--requirements)
 [![Security](https://img.shields.io/badge/LAN_Security-Hardened-b91c1c)](#security-requirements-checklist)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 *Blazing-fast **Laptop ↔ Mobile ↔ Tablet** file transfers, persistent device vaults, per-session peer consent, admin audit trails, and 1-to-1 private messaging — compiled into a single native Rust binary.*
 
@@ -49,6 +50,9 @@ Unlike simple static HTTP file servers, LocalDrop Rust implements:
 - [Configuration & Environment Variables](#configuration--environment-variables)
 - [Privacy & Runtime Data](#privacy--runtime-data)
 - [Tech Stack](#tech-stack)
+- [Security Policy](#security-policy)
+- [Contributing](#contributing)
+- [License](#license)
 
 ---
 
@@ -306,3 +310,21 @@ All of these paths — along with `target/`, `*.exe`, `*.pdb`, and local tool me
 - **Security & Utilities:** `sha2`, `rand`, `crc32fast`, `qrcode` (SVG), `if-addrs`, `mime_guess`, `percent-encoding`
 - **Frontend:** Vanilla HTML5, CSS3, and ES6 JavaScript (zero heavy frameworks, zero external CDN dependencies)
 - **Release Profile:** `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`
+
+---
+
+## Security Policy
+
+Please report security vulnerabilities privately via [GitHub Private Security Advisories](https://github.com/Nauman-rajput/Local-file-sharing/security/advisories/new) or email `muhammadnumaan8@gmail.com` — **never** via public issues. See [`SECURITY.md`](SECURITY.md) for supported versions, scope, and deployment hardening rules.
+
+---
+
+## Contributing
+
+Contributions are welcome! Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for build commands, PR guidelines, and mandatory security invariants, and follow our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
+---
+
+## License
+
+This project is licensed under the **MIT License** — see the [`LICENSE`](LICENSE) file for full details.
