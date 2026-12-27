@@ -105,7 +105,7 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
 > - Use the bundled [`allow-firewall.bat`](allow-firewall.bat) script so Windows Defender Firewall restricts inbound connections strictly to `remoteip=LocalSubnet`.
 
 ### Authentication & Session Security
-- **Startup Admin Token & Role Isolation:** Host `ADMIN` access requires BOTH loopback (`127.0.0.1` / `::1`) AND the per-startup `ld_admin` `HttpOnly; SameSite=Strict` cookie obtained via `http://localhost:8080/?admin=<token>` (printed in the console on startup). Loopback requests without the token (e.g., behind a reverse proxy) are treated as LAN clients.
+- **Local-Only Host Admin & Role Isolation:** Host `ADMIN` access is strictly limited to direct localhost (`127.0.0.1` / `::1`) connections with no reverse-proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`). Remote LAN logins into the `ADMIN` account are rejected with `HTTP 403`. When deploying behind a reverse proxy, set optional `LOCALDROP_ADMIN_TOKEN` (≥ 16 chars) to also require the `ld_admin` `HttpOnly; SameSite=Strict` cookie via `http://localhost:PORT/?admin=<token>`.
 - **DNS-Rebinding Protection:** Every HTTP request validates the `Host` header against an explicit allowlist (`localhost`, valid IP literals, and optional `LOCALDROP_ALLOWED_HOSTS`) and rejects unknown hosts with `HTTP 403`.
 - **Argon2id Password Hashing:** Passwords are stored using versioned `a2$` **Argon2id** hashes computed in `spawn_blocking` outside global locks. Legacy salted `SHA-256` records remain compatible and auto-upgrade to Argon2id on next successful sign-in. Raw passwords, salts, and hashes are **never** returned by any API endpoint or broadcast event.
 - **Constant-Time Verification (`ct_eq`):** Admin tokens, PINs, QR pair tokens, and legacy digests are verified in constant time (`src/security.rs`).
@@ -153,7 +153,7 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
 | **Network Isolation** | Windows Firewall rule restricted to `remoteip=LocalSubnet` | `allow-firewall.bat` |
 | **Transport Confidentiality** | Plain HTTP for trusted LAN; use TLS reverse proxy / VPN on untrusted networks | Deployment requirement |
 | **Password Protection** | Versioned `a2$` **Argon2id** hashing (`spawn_blocking`) + automatic legacy SHA-256 upgrade | `src/devices.rs`, `src/main.rs` |
-| **Admin Proxy Defense** | Loopback + startup `ld_admin` `HttpOnly; SameSite=Strict` cookie | `src/main.rs` |
+| **Admin Proxy Defense** | Local-only `ADMIN` (blocks proxy headers & remote `ADMIN` login); optional `LOCALDROP_ADMIN_TOKEN` cookie | `src/main.rs` |
 | **DNS-Rebinding Defense** | Explicit `Host` header allowlist (`LOCALDROP_ALLOWED_HOSTS`) | `src/main.rs` |
 | **Stored XSS on Files** | `/api/files/*` JS → `text/plain`, HTML/SVG/XML → `CSP: sandbox` | `src/main.rs` |
 | **Upload & Archive Integrity** | Chunk byte-range completeness (`409`), ZIP32 limits (`413`) | `src/main.rs`, `src/zip_stream.rs` |
@@ -285,7 +285,7 @@ All settings are optional and have safe local defaults:
 | `PERSONAL_DIR` | `.\Personal` | Root directory for personal/private files. |
 | `DEVICES_DIR` | `.\Devices` | Root directory holding per-device `LD-XXXX` vaults. |
 | `LOCALDROP_PIN` | *(disabled)* | Optional 4–8 digit numeric Join PIN enabled at startup (`off` / `none` disables). |
-| `LOCALDROP_ADMIN_TOKEN` | *(random 24-byte hex)* | Optional startup token (≥ 16 chars) required on `http://localhost:PORT/?admin=<token>` to unlock Host Admin cookie. |
+| `LOCALDROP_ADMIN_TOKEN` | *(disabled)* | Optional opt-in token (≥ 16 chars) to require `ld_admin` cookie on `http://localhost:PORT/?admin=<token>` when behind a reverse proxy. |
 | `LOCALDROP_ALLOWED_HOSTS` | *(localhost + IP literals)* | Optional comma-separated extra hostnames allowed by the DNS-rebinding `Host` filter. |
 
 **PowerShell Example:**

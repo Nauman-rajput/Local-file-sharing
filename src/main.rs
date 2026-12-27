@@ -75,7 +75,7 @@ pub(crate) struct AppState {
     pub(crate) notes_file: PathBuf,
     pub(crate) profile_dir: PathBuf,
     pub(crate) port: u16,
-    pub(crate) admin_token: String,
+    pub(crate) admin_token: Option<String>,
     pub(crate) allowed_hosts: Vec<String>,
     pub(crate) sse_tx: broadcast::Sender<(String, String)>,
     pub(crate) security: Arc<RwLock<SecurityManager>>,
@@ -250,13 +250,35 @@ pub(crate) fn is_local_ip(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
-/// BUG-01: Require BOTH a loopback source IP AND the startup `ld_admin` cookie so a local
-/// reverse proxy forwarding remote traffic never grants Admin access.
+/// Detects common reverse-proxy forwarding headers so proxied traffic arriving over
+/// loopback is never mistakenly elevated to Host Admin.
+fn has_proxy_headers(headers: &HeaderMap) -> bool {
+    const PROXY_HEADERS: &[&str] = &[
+        "x-forwarded-for",
+        "forwarded",
+        "x-real-ip",
+        "cf-connecting-ip",
+    ];
+    PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+/// Strictly local-only Admin check:
+/// - Always requires a loopback source IP (`127.0.0.1` / `::1`).
+/// - By default (`admin_token: None`), grants automatic Admin to direct localhost requests
+///   that do NOT carry reverse-proxy forwarding headers.
+/// - When `LOCALDROP_ADMIN_TOKEN` is configured (`admin_token: Some(tok)`), also requires
+///   the matching `ld_admin` `HttpOnly; SameSite=Strict` cookie.
 pub(crate) fn is_admin_request(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> bool {
-    is_local_ip(addr)
-        && parse_cookie(headers, "ld_admin")
-            .map(|tok| ct_eq(&tok, &state.admin_token))
+    if !is_local_ip(addr) {
+        return false;
+    }
+    if let Some(ref tok) = state.admin_token {
+        parse_cookie(headers, "ld_admin")
+            .map(|c| ct_eq(&c, tok))
             .unwrap_or(false)
+    } else {
+        !has_proxy_headers(headers)
+    }
 }
 
 /// BUG-02: Allowlist check for HTTP `Host` headers to prevent DNS-rebinding attacks.
@@ -1850,13 +1872,13 @@ async fn serve_index(
     Query(q): Query<IndexQuery>,
 ) -> Response {
     if is_local_ip(&addr) {
-        if let Some(tok) = q.admin.as_deref() {
-            if !tok.is_empty() && ct_eq(tok, &state.admin_token) {
+        if let (Some(ref expected), Some(tok)) = (&state.admin_token, q.admin.as_deref()) {
+            if !tok.is_empty() && ct_eq(tok, expected) {
                 return (
                     StatusCode::SEE_OTHER,
                     [
                         (header::LOCATION, HeaderValue::from_static("/")),
-                        (header::SET_COOKIE, build_admin_cookie(&state.admin_token)),
+                        (header::SET_COOKIE, build_admin_cookie(expected)),
                     ],
                     "",
                 )
@@ -2186,6 +2208,12 @@ async fn api_auth_login(
 
     match login_res {
         Ok(dev) => {
+            if !is_local && dev.id == ADMIN_ID {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "Admin account is only accessible from the local host laptop",
+                );
+            }
             if dev.role != "admin" {
                 ensure_device_dirs(&state.devices_dir, &dev.id);
             }
@@ -5825,11 +5853,10 @@ async fn main() {
 
     let (sse_tx, _) = broadcast::channel::<(String, String)>(256);
 
-    let admin_token = std::env::var("LOCALDROP_ADMIN_TOKEN")
+    let admin_token: Option<String> = std::env::var("LOCALDROP_ADMIN_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| s.len() >= 16)
-        .unwrap_or_else(|| random_hex(24));
+        .filter(|s| s.len() >= 16);
 
     let allowed_hosts: Vec<String> = std::env::var("LOCALDROP_ALLOWED_HOSTS")
         .ok()
@@ -5948,7 +5975,17 @@ async fn main() {
     println!("===============================================================");
     println!("   LocalDrop [RUST TURBO + MULTI-DEVICE VAULTS] — Live!");
     println!("===============================================================");
-    println!("   Laptop URL : http://localhost:{}/?admin={}", active_port, admin_token);
+    if let Some(ref tok) = admin_token {
+        println!(
+            "   Laptop URL : http://localhost:{}/?admin={}   (Admin Token Mode ON)",
+            active_port, tok
+        );
+    } else {
+        println!(
+            "   Laptop URL : http://localhost:{}   (Direct Localhost = Admin Only)",
+            active_port
+        );
+    }
     println!("   Mobile URL : {}   <-- Open on Phone!", primary_url);
     if startup_pin_on {
         println!(
@@ -6008,7 +6045,7 @@ mod security_tests {
             notes_file: tmp.join(".localdrop_notes.json"),
             profile_dir: tmp.join("Profile"),
             port: 8080,
-            admin_token: "test_admin_token_0123456789abcdef".to_string(),
+            admin_token: None,
             allowed_hosts: vec!["localdrop.lan".to_string()],
             sse_tx,
             security: Arc::new(RwLock::new(SecurityManager::new(None))),
@@ -6045,13 +6082,27 @@ mod security_tests {
     }
 
     #[test]
-    fn bug01_admin_requires_loopback_and_cookie() {
+    fn bug01_local_only_admin_and_optional_token() {
         let tmp = temp_test_dir("bug01");
-        let state = make_test_state(&tmp);
+        let mut state = make_test_state(&tmp);
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55555);
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 55555);
 
+        // Default mode: direct localhost is auto-Admin, remote IP is never Admin.
         let empty = HeaderMap::new();
+        assert!(is_admin_request(&state, &loopback, &empty));
+        assert!(!is_admin_request(&state, &remote, &empty));
+
+        // Reverse-proxy headers on loopback must NOT get Admin.
+        for hdr in ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip"] {
+            let mut proxied = HeaderMap::new();
+            proxied.insert(hdr, HeaderValue::from_static("203.0.113.5"));
+            assert!(!is_admin_request(&state, &loopback, &proxied));
+        }
+
+        // Optional LOCALDROP_ADMIN_TOKEN mode: requires matching ld_admin cookie too.
+        let tok = "test_admin_token_0123456789abcdef".to_string();
+        state.admin_token = Some(tok.clone());
         assert!(!is_admin_request(&state, &loopback, &empty));
 
         let mut wrong_cookie = HeaderMap::new();
@@ -6062,7 +6113,7 @@ mod security_tests {
         assert!(!is_admin_request(&state, &loopback, &wrong_cookie));
 
         let mut valid_cookie = HeaderMap::new();
-        valid_cookie.insert(header::COOKIE, build_admin_cookie(&state.admin_token));
+        valid_cookie.insert(header::COOKIE, build_admin_cookie(&tok));
         assert!(is_admin_request(&state, &loopback, &valid_cookie));
         assert!(!is_admin_request(&state, &remote, &valid_cookie));
 
@@ -6335,10 +6386,18 @@ mod security_tests {
     #[test]
     fn ipv6_loopback_admin_check() {
         let tmp = temp_test_dir("bug01_v6");
-        let state = make_test_state(&tmp);
+        let mut state = make_test_state(&tmp);
         let loopback_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 44444);
+        assert!(is_admin_request(&state, &loopback_v6, &HeaderMap::new()));
+
+        let mut proxied = HeaderMap::new();
+        proxied.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        assert!(!is_admin_request(&state, &loopback_v6, &proxied));
+
+        let tok = "test_admin_token_v6_0123456789abc".to_string();
+        state.admin_token = Some(tok.clone());
         let mut valid_cookie = HeaderMap::new();
-        valid_cookie.insert(header::COOKIE, build_admin_cookie(&state.admin_token));
+        valid_cookie.insert(header::COOKIE, build_admin_cookie(&tok));
         assert!(is_admin_request(&state, &loopback_v6, &valid_cookie));
         assert!(!is_admin_request(&state, &loopback_v6, &HeaderMap::new()));
         let _ = std::fs::remove_dir_all(&tmp);
