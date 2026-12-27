@@ -1,9 +1,14 @@
 use crate::security::{ct_eq, generate_token};
+use argon2::{
+    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -48,14 +53,82 @@ pub struct SettingsPatch {
     pub message_sounds: Option<bool>,
 }
 
-/// Writes data to a temp file first, then swaps it in, so a crash never truncates state files.
-pub(crate) fn atomic_write(path: &Path, data: &[u8]) {
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, data).is_ok() {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+/// Writes data to a unique temp file in the same directory, flushes to disk with `sync_all`,
+/// and atomically replaces `path` WITHOUT deleting the old file first.
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "state".to_string());
+    let tmp = parent.join(format!(
+        "{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        generate_token(6)
+    ));
+
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        let _ = std::fs::rename(&tmp, path);
+    }
+
+    let replace_res = replace_file_atomic(&tmp, path);
+    if replace_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    replace_res
+}
+
+#[cfg(unix)]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let tmp_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -190,7 +263,10 @@ fn blank_device(id: &str, name: &str, role: &str) -> RegisteredDevice {
     }
 }
 
-pub fn hash_password(salt: &str, password: &str) -> String {
+pub const ARGON2_PREFIX: &str = "a2$";
+
+/// Legacy salted SHA-256 hash retained only for verifying & upgrading pre-Argon2id records.
+pub fn hash_password_legacy(salt: &str, password: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{}:{}", salt, password).as_bytes());
     let digest = hasher.finalize();
@@ -199,6 +275,41 @@ pub fn hash_password(salt: &str, password: &str) -> String {
         out.push_str(&format!("{:02x}", b));
     }
     out
+}
+
+/// Computes a versioned Argon2id password hash prefixed with `a2$`.
+pub fn hash_password_argon2(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| format!("Password hashing failed: {}", e))?;
+    Ok(format!("{}{}", ARGON2_PREFIX, hash))
+}
+
+/// Verifies a password against either a versioned `a2$` Argon2id hash or a legacy salted SHA-256 hash.
+/// Returns `(matched, needs_upgrade)`.
+pub fn verify_password_hash(salt: &str, stored_hash: &str, password: &str) -> (bool, bool) {
+    if stored_hash.is_empty() || password.is_empty() {
+        return (false, false);
+    }
+    if let Some(encoded) = stored_hash.strip_prefix(ARGON2_PREFIX) {
+        let Ok(parsed) = PasswordHash::new(encoded) else {
+            return (false, false);
+        };
+        let ok = Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+        (ok, false)
+    } else {
+        let cand = hash_password_legacy(salt, password);
+        let ok = ct_eq(stored_hash, &cand);
+        (ok, ok)
+    }
+}
+
+#[allow(dead_code)]
+pub fn hash_password(salt: &str, password: &str) -> String {
+    hash_password_legacy(salt, password)
 }
 
 pub fn canonical_pair(a: &str, b: &str) -> (String, String) {
@@ -256,7 +367,7 @@ impl DeviceManager {
         let mut list: Vec<&RegisteredDevice> = self.devices.values().collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         if let Ok(data) = serde_json::to_string_pretty(&list) {
-            atomic_write(&self.storage_file, data.as_bytes());
+            let _ = atomic_write(&self.storage_file, data.as_bytes());
         }
     }
 
@@ -285,28 +396,42 @@ impl DeviceManager {
             .unwrap_or_else(|| blank_device(ADMIN_ID, &self.admin_default_name, "admin"))
     }
 
-    pub fn set_admin_password(&mut self, password: &str) -> Result<RegisteredDevice, String> {
-        let pw_len = password.chars().count();
+    pub fn set_admin_password_hash(
+        &mut self,
+        password_hash: Option<String>,
+    ) -> Result<RegisteredDevice, String> {
         let entry = self
             .devices
             .entry(ADMIN_ID.to_string())
             .or_insert_with(|| blank_device(ADMIN_ID, &self.admin_default_name, "admin"));
 
-        if pw_len == 0 {
-            entry.password_salt.clear();
-            entry.password_hash.clear();
-        } else if !(4..=64).contains(&pw_len) {
-            return Err("Admin password must be 4 to 64 characters".to_string());
-        } else {
-            let salt = generate_token(16);
-            let hash = hash_password(&salt, password);
-            entry.password_salt = salt;
-            entry.password_hash = hash;
+        match password_hash {
+            None => {
+                entry.password_salt.clear();
+                entry.password_hash.clear();
+            }
+            Some(hash) => {
+                entry.password_salt.clear();
+                entry.password_hash = hash;
+            }
         }
-
+        entry.updated_at = now_ms();
         let cloned = entry.clone();
         self.save();
         Ok(cloned)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_admin_password(&mut self, password: &str) -> Result<RegisteredDevice, String> {
+        let pw_len = password.chars().count();
+        if pw_len == 0 {
+            self.set_admin_password_hash(None)
+        } else if !(4..=64).contains(&pw_len) {
+            Err("Admin password must be 4 to 64 characters".to_string())
+        } else {
+            let hash = hash_password_argon2(password)?;
+            self.set_admin_password_hash(Some(hash))
+        }
     }
 
     /// Updates display name / bio / device model for any device (fields only when provided).
@@ -351,23 +476,33 @@ impl DeviceManager {
         Ok(cloned)
     }
 
-    /// Sets a password without checking the current one (host-laptop / local flows only).
-    pub fn set_password_direct(&mut self, device_id: &str, password: &str) -> Result<(), String> {
+    /// Applies a pre-computed password hash (e.g. from Argon2id inside `spawn_blocking`).
+    pub fn apply_password_hash(
+        &mut self,
+        device_id: &str,
+        password_hash: String,
+    ) -> Result<(), String> {
         let key = device_id.trim().to_uppercase();
-        let pw_len = password.chars().count();
-        if !(4..=64).contains(&pw_len) {
-            return Err("Password must be 4 to 64 characters".to_string());
-        }
         let entry = self.devices.get_mut(&key).ok_or("Device not found")?;
-        let salt = generate_token(16);
-        entry.password_salt = salt.clone();
-        entry.password_hash = hash_password(&salt, password);
+        entry.password_salt.clear();
+        entry.password_hash = password_hash;
         entry.updated_at = now_ms();
         self.save();
         Ok(())
     }
 
-    /// Remote password change: verifies the current password first, then rotates the salt.
+    /// Sets a password without checking the current one (host-laptop / local flows only).
+    #[allow(dead_code)]
+    pub fn set_password_direct(&mut self, device_id: &str, password: &str) -> Result<(), String> {
+        let pw_len = password.chars().count();
+        if !(4..=64).contains(&pw_len) {
+            return Err("Password must be 4 to 64 characters".to_string());
+        }
+        let hash = hash_password_argon2(password)?;
+        self.apply_password_hash(device_id, hash)
+    }
+
+    /// Remote password change: verifies the current password first, then stores an Argon2id hash.
     #[allow(dead_code)]
     pub fn change_password(
         &mut self,
@@ -383,8 +518,8 @@ impl DeviceManager {
         {
             let dev = self.devices.get(&key).ok_or("Device not found")?;
             if !dev.password_hash.is_empty() {
-                let cand = hash_password(&dev.password_salt, current);
-                if !ct_eq(&dev.password_hash, &cand) {
+                let (ok, _) = verify_password_hash(&dev.password_salt, &dev.password_hash, current);
+                if !ok {
                     return Err("Current password is incorrect".to_string());
                 }
             }
@@ -439,6 +574,29 @@ impl DeviceManager {
         before - self.sessions.len()
     }
 
+    pub fn register_device_with_hash(
+        &mut self,
+        name: &str,
+        password_hash: String,
+        ip: &str,
+    ) -> Result<RegisteredDevice, String> {
+        let trimmed_name = name.trim();
+        let name_len = trimmed_name.chars().count();
+        if !(1..=40).contains(&name_len) {
+            return Err("Device name must be 1 to 40 characters".to_string());
+        }
+
+        let id = self.generate_unique_id();
+        let mut dev = blank_device(&id, trimmed_name, "device");
+        dev.password_salt.clear();
+        dev.password_hash = password_hash;
+        dev.last_ip = ip.to_string();
+        self.devices.insert(id, dev.clone());
+        self.save();
+        Ok(dev)
+    }
+
+    #[allow(dead_code)]
     pub fn register_device(
         &mut self,
         name: &str,
@@ -454,18 +612,38 @@ impl DeviceManager {
         if !(4..=64).contains(&pw_len) {
             return Err("Device password must be 4 to 64 characters".to_string());
         }
-
-        let id = self.generate_unique_id();
-        let salt = generate_token(16);
-        let mut dev = blank_device(&id, trimmed_name, "device");
-        dev.password_salt = salt.clone();
-        dev.password_hash = hash_password(&salt, password);
-        dev.last_ip = ip.to_string();
-        self.devices.insert(id, dev.clone());
-        self.save();
-        Ok(dev)
+        let hash = hash_password_argon2(password)?;
+        self.register_device_with_hash(trimmed_name, hash, ip)
     }
 
+    /// Snapshot of `(device_id, salt, password_hash)` candidates so callers can run Argon2id
+    /// verification inside `spawn_blocking` without holding any `RwLock`.
+    pub fn credential_candidates(
+        &self,
+        device_id_opt: Option<&str>,
+    ) -> Vec<(String, String, String)> {
+        let explicit_id = device_id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase());
+
+        if let Some(id) = explicit_id {
+            match self.devices.get(&id) {
+                Some(dev) if !dev.password_hash.is_empty() => {
+                    vec![(dev.id.clone(), dev.password_salt.clone(), dev.password_hash.clone())]
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            self.devices
+                .values()
+                .filter(|d| !d.password_hash.is_empty())
+                .map(|d| (d.id.clone(), d.password_salt.clone(), d.password_hash.clone()))
+                .collect()
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn verify_login(
         &self,
         device_id_opt: Option<&str>,
@@ -475,40 +653,18 @@ impl DeviceManager {
             return Err(LoginErr::Invalid);
         }
 
-        let explicit_id = device_id_opt
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_uppercase());
-
-        if let Some(id) = explicit_id {
-            let Some(dev) = self.devices.get(&id) else {
-                return Err(LoginErr::Invalid);
-            };
-            if dev.password_hash.is_empty() {
-                return Err(LoginErr::Invalid);
+        let candidates = self.credential_candidates(device_id_opt);
+        let mut matches: Vec<String> = Vec::new();
+        for (id, salt, hash) in candidates {
+            let (ok, _) = verify_password_hash(&salt, &hash, password);
+            if ok {
+                matches.push(id);
             }
-            let cand = hash_password(&dev.password_salt, password);
-            if ct_eq(&dev.password_hash, &cand) {
-                Ok(dev.clone())
-            } else {
-                Err(LoginErr::Invalid)
-            }
-        } else {
-            let mut matches: Vec<&RegisteredDevice> = Vec::new();
-            for dev in self.devices.values() {
-                if dev.password_hash.is_empty() {
-                    continue;
-                }
-                let cand = hash_password(&dev.password_salt, password);
-                if ct_eq(&dev.password_hash, &cand) {
-                    matches.push(dev);
-                }
-            }
-            match matches.len() {
-                1 => Ok(matches[0].clone()),
-                0 => Err(LoginErr::Invalid),
-                _ => Err(LoginErr::Ambiguous),
-            }
+        }
+        match matches.len() {
+            1 => self.devices.get(&matches[0]).cloned().ok_or(LoginErr::Invalid),
+            0 => Err(LoginErr::Invalid),
+            _ => Err(LoginErr::Ambiguous),
         }
     }
 

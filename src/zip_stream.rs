@@ -8,11 +8,43 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
+pub const MAX_ZIP32_BYTES: u64 = 4_000_000_000;
+pub const MAX_ZIP32_ENTRIES: usize = 65_000;
+
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
     pub abs_path: PathBuf,
     pub zip_name: String,
     pub mtime: SystemTime,
+    pub size: u64,
+}
+
+/// Validates ZIP32 archive limits before streaming so oversized archives fail fast with HTTP 413.
+pub fn validate_zip32_limits(entries: &[ZipEntry]) -> Result<u64, String> {
+    if entries.len() > MAX_ZIP32_ENTRIES {
+        return Err(format!(
+            "Archive exceeds ZIP32 limit of {} entries (found {}). Download fewer items at once.",
+            MAX_ZIP32_ENTRIES,
+            entries.len()
+        ));
+    }
+    let mut total: u64 = 0;
+    for entry in entries {
+        if entry.size > MAX_ZIP32_BYTES {
+            return Err(format!(
+                "File '{}' exceeds the 4 GB ZIP32 archive limit. Download it directly instead.",
+                entry.zip_name
+            ));
+        }
+        total = total.saturating_add(entry.size);
+        if total > MAX_ZIP32_BYTES {
+            return Err(
+                "Selected files exceed the 4 GB ZIP32 archive limit. Download smaller batches or individual files."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(total)
 }
 
 fn dos_datetime(mtime: SystemTime) -> (u16, u16) {

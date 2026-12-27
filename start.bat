@@ -12,7 +12,7 @@ if not exist "localdrop.exe" (
     for /r target %%F in (localdrop.exe) do copy /y "%%F" "localdrop.exe" >nul
 )
 echo Starting LocalDrop Rust Turbo Server...
+echo Open the printed Laptop URL (with ?admin= token) from the console below.
 echo.
-start "" "http://localhost:8080"
 "localdrop.exe"
 pause

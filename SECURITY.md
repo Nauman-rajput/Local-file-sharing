@@ -56,8 +56,9 @@ When submitting a report, please include:
 To run LocalDrop Rust safely:
 
 1. **Restrict Firewall Access to LAN Only:** Run [`allow-firewall.bat`](allow-firewall.bat) as Administrator so inbound rules apply strictly to `remoteip=LocalSubnet` — never open port `8080` to `Any` or forward it on your router.
-2. **Use Trusted Networks (or Encrypt Traffic):** LocalDrop Rust serves plain HTTP for frictionless LAN/QR pairing. On untrusted or shared Wi-Fi networks, wrap it behind an **HTTPS/TLS reverse proxy** (e.g., Caddy/Nginx) or a private **WireGuard/VPN** tunnel.
-3. **Gate New Devices:** Enable `LOCALDROP_PIN` (4–8 digits) or turn on **Require Approval** in the Laptop Security Center when sharing a network with guests.
-4. **Keep Safe Defaults Enabled:** Leave `protect_delete` enabled unless LAN clients explicitly require delete/rename permissions.
-5. **Protect Runtime Data:** Never commit `.localdrop_*.json`, `.localdrop_*.jsonl`, `*.bak`, or storage folders (`Received/`, `Shared/`, `Personal/`, `Devices/`, `Profile/`) to version control. They are excluded via [`.gitignore`](.gitignore).
-6. **Rotate Shared Passwords:** Changing a device password automatically revokes all other active sessions bound to that Device ID.
+2. **Use the Startup Admin Token URL:** Host Admin actions require the printed `http://localhost:PORT/?admin=<token>` URL (sets an `HttpOnly; SameSite=Strict` `ld_admin` cookie). Loopback requests without this cookie are treated as unprivileged LAN clients.
+3. **Use Trusted Networks (or Encrypt Traffic):** LocalDrop Rust serves plain HTTP for frictionless LAN/QR pairing. On untrusted or shared Wi-Fi networks, wrap it behind an **HTTPS/TLS reverse proxy** (e.g., Caddy/Nginx) or a private **WireGuard/VPN** tunnel, and configure `LOCALDROP_ALLOWED_HOSTS` if using a custom hostname.
+4. **Gate New Devices:** Enable `LOCALDROP_PIN` (4–8 digits) or turn on **Require Approval** in the Laptop Security Center when sharing a network with guests.
+5. **Keep Safe Defaults Enabled:** Leave `protect_delete` enabled unless LAN clients explicitly require delete/rename permissions.
+6. **Protect Runtime Data:** Never commit `.localdrop_*.json`, `.localdrop_*.jsonl`, `*.bak`, or storage folders (`Received/`, `Shared/`, `Personal/`, `Devices/`, `Profile/`) to version control. They are excluded via [`.gitignore`](.gitignore).
+7. **Rotate Shared Passwords:** Passwords use versioned `a2$` **Argon2id** hashing (legacy SHA-256 records upgrade automatically on login), and changing a password immediately revokes all other active sessions bound to that Device ID.

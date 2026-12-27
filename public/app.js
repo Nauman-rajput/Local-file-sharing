@@ -430,6 +430,9 @@
         return;
       }
       showAppShell();
+      if (!(auth.isLocal || canAccessAllStorage()) && state.scope === 'received') {
+        state.scope = 'my_received';
+      }
       updateIdentityUI();
       await loadAll();
       connectSSE();
@@ -478,6 +481,9 @@
 
     // Storage stats
     syncAuthStorageFlags(info);
+    if (!info.isLocal && !canAccessAllStorage() && state.scope === 'received') {
+      state.scope = 'my_received';
+    }
     $('statFiles').textContent = `${info.fileCount} ${info.fileCount === 1 ? 'file' : 'files'}`;
     $('statSize').textContent = `${formatBytes(info.totalSize)} total`;
     if (info.receivedCount != null) $('receivedCountBadge').textContent = info.receivedCount;
@@ -3964,7 +3970,7 @@
       } else if (tab === 'shared' || tab === 'my_received' || tab === 'my_shared' || tab === 'personal' || tab === 'all_storage') {
         state.scope = tab;
       } else {
-        state.scope = 'received';
+        state.scope = (state.info && state.info.isLocal) || canAccessAllStorage() ? 'received' : 'my_received';
       }
       state.category = 'all';
       state.currentDir = '';

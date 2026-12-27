@@ -95,14 +95,14 @@ impl ExchangeTracker {
 
     fn save_meta(&self) {
         if let Ok(data) = serde_json::to_string_pretty(&self.file_meta) {
-            let _ = std::fs::write(&self.meta_file, data);
+            let _ = crate::devices::atomic_write(&self.meta_file, data.as_bytes());
         }
     }
 
     fn save_exchanges(&self) {
         let list: Vec<&ExchangeLog> = self.exchanges.iter().collect();
         if let Ok(data) = serde_json::to_string_pretty(&list) {
-            let _ = std::fs::write(&self.exchanges_file, data);
+            let _ = crate::devices::atomic_write(&self.exchanges_file, data.as_bytes());
         }
     }
 

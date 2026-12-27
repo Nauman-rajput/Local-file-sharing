@@ -161,7 +161,7 @@ impl MessagingStore {
             "requests": reqs,
         });
         if let Ok(data) = serde_json::to_string_pretty(&payload) {
-            atomic_write(&self.contacts_file, data.as_bytes());
+            let _ = atomic_write(&self.contacts_file, data.as_bytes());
         }
     }
 
@@ -185,7 +185,7 @@ impl MessagingStore {
                 buf.push('\n');
             }
         }
-        atomic_write(&self.messages_file, buf.as_bytes());
+        let _ = atomic_write(&self.messages_file, buf.as_bytes());
     }
 
     pub fn is_contact(&self, a: &str, b: &str) -> bool {

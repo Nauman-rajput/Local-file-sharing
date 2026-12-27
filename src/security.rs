@@ -30,6 +30,7 @@ pub struct PendingDevice {
 pub struct FailedAttemptRecord {
     pub count: u32,
     pub locked_until: Option<Instant>,
+    pub last: Instant,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,13 +173,20 @@ impl SecurityManager {
     }
 
     pub fn record_failed_attempt(&mut self, ip: &str) -> (u32, Option<u64>) {
+        let now = Instant::now();
         let entry = self
             .failed_attempts
             .entry(ip.to_string())
             .or_insert(FailedAttemptRecord {
                 count: 0,
                 locked_until: None,
+                last: now,
             });
+        if entry.last.elapsed() > LOCKOUT_DURATION {
+            entry.count = 0;
+            entry.locked_until = None;
+        }
+        entry.last = now;
         entry.count += 1;
         let count = entry.count;
         if count >= MAX_FAILED_ATTEMPTS {
@@ -205,6 +213,7 @@ impl SecurityManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_failed_attempts(&mut self, ip: &str) {
         self.failed_attempts.remove(ip);
     }

@@ -105,8 +105,10 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
 > - Use the bundled [`allow-firewall.bat`](allow-firewall.bat) script so Windows Defender Firewall restricts inbound connections strictly to `remoteip=LocalSubnet`.
 
 ### Authentication & Session Security
-- **Salted Password Hashing:** Passwords are stored using per-device salted `SHA-256` (`salt:password`). Raw passwords, salts, and hashes are **never** returned by any API endpoint or broadcast event.
-- **Constant-Time Verification (`ct_eq`):** PINs, tokens, and secret comparisons run in constant time (`src/security.rs`) to mitigate timing side-channel attacks.
+- **Startup Admin Token & Role Isolation:** Host `ADMIN` access requires BOTH loopback (`127.0.0.1` / `::1`) AND the per-startup `ld_admin` `HttpOnly; SameSite=Strict` cookie obtained via `http://localhost:8080/?admin=<token>` (printed in the console on startup). Loopback requests without the token (e.g., behind a reverse proxy) are treated as LAN clients.
+- **DNS-Rebinding Protection:** Every HTTP request validates the `Host` header against an explicit allowlist (`localhost`, valid IP literals, and optional `LOCALDROP_ALLOWED_HOSTS`) and rejects unknown hosts with `HTTP 403`.
+- **Argon2id Password Hashing:** Passwords are stored using versioned `a2$` **Argon2id** hashes computed in `spawn_blocking` outside global locks. Legacy salted `SHA-256` records remain compatible and auto-upgrade to Argon2id on next successful sign-in. Raw passwords, salts, and hashes are **never** returned by any API endpoint or broadcast event.
+- **Constant-Time Verification (`ct_eq`):** Admin tokens, PINs, QR pair tokens, and legacy digests are verified in constant time (`src/security.rs`).
 - **Hardened Session Cookies:** Cryptographically random 24-byte hex session tokens (`ld_token`) are issued with:
   ```text
   HttpOnly; SameSite=Strict; Path=/; Max-Age=86400
@@ -138,8 +140,11 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
   - `Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'self'`
 - **CSRF Origin Protection:** Cross-origin `POST` and `DELETE` requests to `/api/*` whose `Origin` does not match the request `Host` are blocked with `HTTP 403`.
 - **Path Traversal Protection:** File paths are resolved through `std::fs::canonicalize` and verified to remain strictly inside the caller's authorized storage root (Windows UNC prefixes stripped cleanly before comparison).
-- **Payload-Less Private SSE Signals:** The shared Server-Sent Events stream notifies clients of new DMs or contact updates **without transmitting message contents** — each client must refetch its own authorized view.
-- **Crash-Safe Atomic Persistence:** State files (`.localdrop_*.json`) are written to a `.tmp` file first and swapped into place via `atomic_write` to avoid truncation/corruption on sudden shutdowns.
+- **Admin Inbox Privacy:** Remote LAN devices can upload to `Received/`, but reading the Host Admin `Received/` inbox requires explicit Admin All-Storage permission; remote clients default to their isolated `my_received` inbox.
+- **Stored XSS Defense on `/api/files/*`:** JavaScript MIME responses are rewritten to `text/plain; charset=utf-8`, and HTML / SVG / XML responses receive `Content-Security-Policy: sandbox`.
+- **Payload-Less & Scoped SSE Signals:** Private DMs/contacts carry zero payload on SSE, and `files`/`peer_file`/`exchange` events are scoped strictly to Admin, sender, recipient, All-Storage viewers, or `Shared` scope (others receive `{}`).
+- **Chunked Upload Integrity & ZIP32 Limits:** Every chunked upload tracks written byte ranges `[start, end)` — out-of-bounds writes return `HTTP 400`, and completing an incomplete upload returns `HTTP 409` without deleting the session. ZIP downloads exceeding `4 GB` or `65,000` entries fail fast with `HTTP 413`.
+- **Crash-Safe Atomic Persistence:** State files (`.localdrop_*.json`) are written to a unique temp file in the same directory, flushed via `sync_all()`, and atomically swapped in (`MoveFileExW` on Windows / `rename` on Unix) without deleting the previous file first.
 
 ### Security Requirements Checklist
 
@@ -147,7 +152,11 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
 | :--- | :--- | :--- |
 | **Network Isolation** | Windows Firewall rule restricted to `remoteip=LocalSubnet` | `allow-firewall.bat` |
 | **Transport Confidentiality** | Plain HTTP for trusted LAN; use TLS reverse proxy / VPN on untrusted networks | Deployment requirement |
-| **Password Protection** | Per-device salted `SHA-256`; never exposed in API/SSE | `src/devices.rs` |
+| **Password Protection** | Versioned `a2$` **Argon2id** hashing (`spawn_blocking`) + automatic legacy SHA-256 upgrade | `src/devices.rs`, `src/main.rs` |
+| **Admin Proxy Defense** | Loopback + startup `ld_admin` `HttpOnly; SameSite=Strict` cookie | `src/main.rs` |
+| **DNS-Rebinding Defense** | Explicit `Host` header allowlist (`LOCALDROP_ALLOWED_HOSTS`) | `src/main.rs` |
+| **Stored XSS on Files** | `/api/files/*` JS → `text/plain`, HTML/SVG/XML → `CSP: sandbox` | `src/main.rs` |
+| **Upload & Archive Integrity** | Chunk byte-range completeness (`409`), ZIP32 limits (`413`) | `src/main.rs`, `src/zip_stream.rs` |
 | **Timing Attack Resistance** | Constant-time string comparison (`ct_eq`) | `src/security.rs` |
 | **Session Integrity** | 24-byte random hex token, `HttpOnly; SameSite=Strict`, IP-bound, `Max-Age=86400` | `src/devices.rs`, `src/main.rs` |
 | **Brute-Force Defense** | 5 failed attempts → 5-minute IP lockout (`HTTP 429`) | `src/security.rs` |
@@ -158,7 +167,7 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
 | **Upload Hardening** | Avatar ≤ `512 KB` + magic-byte validation (`PNG`/`JPEG`/`GIF`/`WEBP`) | `src/profile.rs` |
 | **Messaging Privacy & Anti-Spam** | Payload-less SSE signals, 10 msgs / 10s rate limit (`HTTP 429`), 4,000-char cap | `src/messaging.rs` |
 | **Auditability** | 60-event security audit log + full exchange & ID-reference logs | `src/security.rs`, `src/exchange.rs` |
-| **State Durability** | Crash-safe temp-file write + rename (`atomic_write`) | `src/devices.rs` |
+| **State Durability** | Unique temp + `sync_all` + `MoveFileExW` / `rename` (never deletes old first) | `src/devices.rs`, `src/exchange.rs` |
 | **Repo Secret Hygiene** | All `.localdrop_*` state, user folders, and binaries excluded via `.gitignore` | `.gitignore` |
 
 **Operator Security Checklist:**
@@ -276,6 +285,8 @@ All settings are optional and have safe local defaults:
 | `PERSONAL_DIR` | `.\Personal` | Root directory for personal/private files. |
 | `DEVICES_DIR` | `.\Devices` | Root directory holding per-device `LD-XXXX` vaults. |
 | `LOCALDROP_PIN` | *(disabled)* | Optional 4–8 digit numeric Join PIN enabled at startup (`off` / `none` disables). |
+| `LOCALDROP_ADMIN_TOKEN` | *(random 24-byte hex)* | Optional startup token (≥ 16 chars) required on `http://localhost:PORT/?admin=<token>` to unlock Host Admin cookie. |
+| `LOCALDROP_ALLOWED_HOSTS` | *(localhost + IP literals)* | Optional comma-separated extra hostnames allowed by the DNS-rebinding `Host` filter. |
 
 **PowerShell Example:**
 

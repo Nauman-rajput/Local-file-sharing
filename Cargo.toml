@@ -7,6 +7,7 @@ repository = "https://github.com/Nauman-rajput/Local-file-sharing"
 description = "High-speed local IP file sharing platform (Laptop <-> Mobile) written in Rust"
 
 [dependencies]
+argon2 = "0.5"
 axum = "0.8"
 bytes = "1"
 chrono = "0.4"

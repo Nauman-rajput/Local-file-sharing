@@ -47,10 +47,11 @@ use tokio::{
     sync::broadcast,
 };
 use tokio_util::io::ReaderStream;
-use zip_stream::{spawn_zip_stream, ZipEntry};
+use zip_stream::{spawn_zip_stream, validate_zip32_limits, ZipEntry};
 
 const EMBED_INDEX: &str = include_str!("../public/index.html");
 const EMBED_STYLES: &str = include_str!("../public/styles.css");
+const EMBED_REDESIGN: &str = include_str!("../public/redesign.css");
 const EMBED_APP: &str = include_str!("../public/app.js");
 
 const CATEGORY_FOLDERS: &[&str] = &[
@@ -74,6 +75,8 @@ pub(crate) struct AppState {
     pub(crate) notes_file: PathBuf,
     pub(crate) profile_dir: PathBuf,
     pub(crate) port: u16,
+    pub(crate) admin_token: String,
+    pub(crate) allowed_hosts: Vec<String>,
     pub(crate) sse_tx: broadcast::Sender<(String, String)>,
     pub(crate) security: Arc<RwLock<SecurityManager>>,
     pub(crate) device_mgr: Arc<RwLock<DeviceManager>>,
@@ -121,6 +124,49 @@ struct ConnectedDevice {
     online: bool,
 }
 
+/// Tracks uploaded byte ranges `[start, end)` so incomplete chunked uploads are rejected (`409`).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ByteRanges(Vec<(u64, u64)>);
+
+impl ByteRanges {
+    pub(crate) fn add(&mut self, start: u64, end: u64, total: u64) -> bool {
+        if start > end || end > total {
+            return false;
+        }
+        if start == end {
+            return true;
+        }
+        self.0.push((start, end));
+        self.0.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.0.len());
+        for (s, e) in self.0.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        self.0 = merged;
+        true
+    }
+
+    pub(crate) fn complete(&self, total: u64) -> bool {
+        if total == 0 {
+            return true;
+        }
+        let mut reached = 0u64;
+        for &(s, e) in &self.0 {
+            if s > reached {
+                break;
+            }
+            reached = reached.max(e);
+        }
+        reached >= total
+    }
+}
+
 struct ChunkedSession {
     temp_path: PathBuf,
     final_path: PathBuf,
@@ -134,6 +180,7 @@ struct ChunkedSession {
     owner_id: String,
     direction: String,
     total_size: u64,
+    ranges: RwLock<ByteRanges>,
     file: std::fs::File,
     last_active: RwLock<Instant>,
 }
@@ -203,6 +250,198 @@ pub(crate) fn is_local_ip(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
+/// BUG-01: Require BOTH a loopback source IP AND the startup `ld_admin` cookie so a local
+/// reverse proxy forwarding remote traffic never grants Admin access.
+pub(crate) fn is_admin_request(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> bool {
+    is_local_ip(addr)
+        && parse_cookie(headers, "ld_admin")
+            .map(|tok| ct_eq(&tok, &state.admin_token))
+            .unwrap_or(false)
+}
+
+/// BUG-02: Allowlist check for HTTP `Host` headers to prevent DNS-rebinding attacks.
+pub(crate) fn host_allowed(host: &str, extra: &[String]) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let name = match trimmed.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => trimmed.split(':').next().unwrap_or(""),
+    };
+    if name.is_empty() {
+        return false;
+    }
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || extra.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// BUG-05: Hardens `/api/files/*` responses against stored XSS from uploaded HTML/SVG/XML/JS.
+pub(crate) fn harden_file_response_headers(path: &str, hdrs: &mut HeaderMap) {
+    if !path.starts_with("/api/files/") {
+        return;
+    }
+    let media_type = hdrs
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_js = matches!(
+        media_type.as_str(),
+        "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+    );
+    if is_js {
+        hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+    }
+
+    let is_active_markup = matches!(
+        media_type.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml"
+    ) || media_type.ends_with("+xml");
+    if is_active_markup {
+        hdrs.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
+}
+
+/// BUG-06: Scope private transfer/exchange SSE events so unrelated clients receive `{}`.
+pub(crate) fn filter_sse_event(
+    ev: &str,
+    data: &str,
+    viewer_id: &str,
+    viewer_is_admin: bool,
+    viewer_all_storage: bool,
+) -> String {
+    if viewer_is_admin || viewer_all_storage {
+        return data.to_string();
+    }
+    if !matches!(ev, "files" | "peer_file" | "exchange") {
+        return data.to_string();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(data) else {
+        return "{}".to_string();
+    };
+    let viewer_up = viewer_id.trim().to_uppercase();
+    let matches_id = |field: &str| {
+        val.get(field)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().eq_ignore_ascii_case(&viewer_up))
+            .unwrap_or(false)
+    };
+    let is_shared_path = || {
+        val.get("path")
+            .and_then(|v| v.as_str())
+            .map(|p| {
+                let norm = p.replace('\\', "/");
+                norm.eq_ignore_ascii_case("Shared")
+                    || norm.len() >= 7 && norm[..7].eq_ignore_ascii_case("Shared/")
+            })
+            .unwrap_or(false)
+    };
+
+    let allow = match ev {
+        "files" => {
+            let is_shared_sec = val
+                .get("section")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("shared"))
+                .unwrap_or(false);
+            let is_generic_change = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(|s| matches!(s, "rename" | "delete"))
+                .unwrap_or(false);
+            is_shared_sec
+                || is_shared_path()
+                || matches_id("fromId")
+                || matches_id("toId")
+                || matches_id("ownerId")
+                || is_generic_change
+        }
+        "peer_file" => matches_id("fromId") || matches_id("targetId"),
+        "exchange" => matches_id("fromId") || matches_id("toId") || is_shared_path(),
+        _ => true,
+    };
+
+    if allow {
+        data.to_string()
+    } else {
+        "{}".to_string()
+    }
+}
+
+/// BUG-07: Verifies credentials in `spawn_blocking` outside any `RwLock`, automatically
+/// upgrading matched legacy SHA-256 hashes to versioned `a2$` Argon2id hashes.
+pub(crate) async fn verify_login_async(
+    state: &AppState,
+    device_id_opt: Option<String>,
+    password: String,
+) -> Result<devices::RegisteredDevice, LoginErr> {
+    if password.is_empty() {
+        return Err(LoginErr::Invalid);
+    }
+    let candidates = state
+        .device_mgr
+        .read()
+        .unwrap()
+        .credential_candidates(device_id_opt.as_deref());
+    if candidates.is_empty() {
+        return Err(LoginErr::Invalid);
+    }
+
+    let pw_check = password.clone();
+    let matches = tokio::task::spawn_blocking(move || {
+        let mut found = Vec::new();
+        for (id, salt, hash) in candidates {
+            let (ok, needs_upgrade) = devices::verify_password_hash(&salt, &hash, &pw_check);
+            if ok {
+                found.push((id, needs_upgrade));
+            }
+        }
+        found
+    })
+    .await
+    .unwrap_or_default();
+
+    match matches.len() {
+        1 => {
+            let (matched_id, needs_upgrade) = &matches[0];
+            if *needs_upgrade {
+                let pw_upgrade = password;
+                if let Ok(Ok(new_hash)) =
+                    tokio::task::spawn_blocking(move || devices::hash_password_argon2(&pw_upgrade))
+                        .await
+                {
+                    let _ = state
+                        .device_mgr
+                        .write()
+                        .unwrap()
+                        .apply_password_hash(matched_id, new_hash);
+                }
+            }
+            state
+                .device_mgr
+                .read()
+                .unwrap()
+                .get_device(matched_id)
+                .ok_or(LoginErr::Invalid)
+        }
+        0 => Err(LoginErr::Invalid),
+        _ => Err(LoginErr::Ambiguous),
+    }
+}
+
 pub(crate) fn client_ip_str(addr: &SocketAddr) -> String {
     match addr.ip() {
         std::net::IpAddr::V6(v6) => {
@@ -239,7 +478,7 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
 }
 
 fn check_access(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> AccessCheck {
-    if is_local_ip(addr) {
+    if is_admin_request(state, addr, headers) {
         let dev_mgr = state.device_mgr.read().unwrap();
         let admin = dev_mgr.admin_device();
         let unlocked = dev_mgr.admin_unlocked_vaults();
@@ -372,7 +611,7 @@ fn enforce_device_path_permission(
         return Err(json_err(StatusCode::BAD_REQUEST, "Invalid path"));
     }
 
-    if parts[0].eq_ignore_ascii_case("Received") || parts[0].eq_ignore_ascii_case("Shared") {
+    if parts[0].eq_ignore_ascii_case("Shared") {
         return match op {
             PathOp::Read => Ok(()),
             PathOp::Write => {
@@ -387,6 +626,51 @@ fn enforce_device_path_permission(
             }
             PathOp::Delete => {
                 if read_only_lan {
+                    Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "Read-Only LAN mode is enabled on the laptop host",
+                    ))
+                } else if protect_delete {
+                    Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "Delete & Rename are locked for LAN devices (enable in Laptop Security Center if needed)",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+    }
+
+    if parts[0].eq_ignore_ascii_case("Received") {
+        return match op {
+            PathOp::Read => {
+                if has_all_storage {
+                    Ok(())
+                } else {
+                    Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "Admin Received inbox is private. Use My Inbox or request All-Storage permission.",
+                    ))
+                }
+            }
+            PathOp::Write => {
+                if read_only_lan {
+                    Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "Read-Only LAN mode is enabled on the laptop host",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            PathOp::Delete => {
+                if !has_all_storage {
+                    Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "Admin Received inbox is private. Request All-Storage permission from Admin.",
+                    ))
+                } else if read_only_lan {
                     Err(json_err(
                         StatusCode::FORBIDDEN,
                         "Read-Only LAN mode is enabled on the laptop host",
@@ -546,8 +830,12 @@ fn enforce_device_path_permission(
     Err(json_err(StatusCode::FORBIDDEN, "Access denied for this path"))
 }
 
-fn enforce_lan_write(state: &AppState, addr: &SocketAddr) -> Result<(), Response> {
-    if is_local_ip(addr) {
+fn enforce_lan_write(
+    state: &AppState,
+    addr: &SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if is_admin_request(state, addr, headers) {
         return Ok(());
     }
     let sec = state.security.read().unwrap();
@@ -560,8 +848,12 @@ fn enforce_lan_write(state: &AppState, addr: &SocketAddr) -> Result<(), Response
     Ok(())
 }
 
-fn enforce_lan_delete(state: &AppState, addr: &SocketAddr) -> Result<(), Response> {
-    if is_local_ip(addr) {
+fn enforce_lan_delete(
+    state: &AppState,
+    addr: &SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    if is_admin_request(state, addr, headers) {
         return Ok(());
     }
     let sec = state.security.read().unwrap();
@@ -580,19 +872,31 @@ fn enforce_lan_delete(state: &AppState, addr: &SocketAddr) -> Result<(), Respons
     Ok(())
 }
 
-/// Security Headers + CSRF Origin Protection middleware for every HTTP request.
-async fn security_middleware(req: Request, next: Next) -> Response {
+/// Host Allowlist (DNS-rebinding) + CSRF Origin + Security Headers + `/api/files/*` XSS Hardening.
+async fn security_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !host_allowed(host, &state.allowed_hosts) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Host header rejected by LocalDrop DNS-rebinding protection" })),
+        )
+            .into_response();
+    }
 
     // Block cross-site forged POST/DELETE calls from malicious web pages
     if path.starts_with("/api/") && (method == Method::POST || method == Method::DELETE) {
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
             let expected_http = format!("http://{}", host);
             let expected_https = format!("https://{}", host);
             if !host.is_empty() && origin != expected_http && origin != expected_https {
@@ -625,6 +929,7 @@ async fn security_middleware(req: Request, next: Next) -> Response {
             "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'self'",
         ),
     );
+    harden_file_response_headers(&path, hdrs);
     resp
 }
 
@@ -1501,7 +1806,10 @@ fn save_notes_async(state: &AppState) {
     let notes_snapshot = state.notes.read().unwrap().clone();
     tokio::spawn(async move {
         if let Ok(data) = serde_json::to_string_pretty(&notes_snapshot) {
-            let _ = fs::write(path, data).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                devices::atomic_write(&path, data.as_bytes())
+            })
+            .await;
         }
     });
 }
@@ -1522,7 +1830,43 @@ fn build_clear_cookie() -> HeaderValue {
     HeaderValue::from_static("ld_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
 }
 
+fn build_admin_cookie(token: &str) -> HeaderValue {
+    let cookie = format!(
+        "ld_admin={}; Path=/; HttpOnly; SameSite=Strict",
+        token
+    );
+    HeaderValue::from_str(&cookie).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+#[derive(Deserialize)]
+struct IndexQuery {
+    admin: Option<String>,
+}
+
 // ---------- Static frontend serving ----------
+async fn serve_index(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(q): Query<IndexQuery>,
+) -> Response {
+    if is_local_ip(&addr) {
+        if let Some(tok) = q.admin.as_deref() {
+            if !tok.is_empty() && ct_eq(tok, &state.admin_token) {
+                return (
+                    StatusCode::SEE_OTHER,
+                    [
+                        (header::LOCATION, HeaderValue::from_static("/")),
+                        (header::SET_COOKIE, build_admin_cookie(&state.admin_token)),
+                    ],
+                    "",
+                )
+                    .into_response();
+            }
+        }
+    }
+    serve_static(State(state), None).await
+}
+
 async fn serve_static(State(state): State<AppState>, path: Option<AxumPath<String>>) -> Response {
     let req_path = path.map(|p| p.0).unwrap_or_default();
     let rel = if req_path.is_empty() || req_path == "/" {
@@ -1562,6 +1906,12 @@ async fn serve_static(State(state): State<AppState>, path: Option<AxumPath<Strin
             EMBED_STYLES,
         )
             .into_response(),
+        "redesign.css" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+            EMBED_REDESIGN,
+        )
+            .into_response(),
         "app.js" => (
             StatusCode::OK,
             [(
@@ -1582,7 +1932,7 @@ async fn api_auth_status(
     headers: HeaderMap,
 ) -> Json<Value> {
     let ip = client_ip_str(&addr);
-    let is_local = is_local_ip(&addr);
+    let is_local = is_admin_request(&state, &addr, &headers);
     let check = check_access(&state, &addr, &headers);
     let (pin_enabled, policy, lockout_secs, qr_paired) = {
         let mut sec = state.security.write().unwrap();
@@ -1674,7 +2024,7 @@ async fn api_auth_register(
     Json(body): Json<RegisterReq>,
 ) -> Response {
     let ip = client_ip_str(&addr);
-    let is_local = is_local_ip(&addr);
+    let is_local = is_admin_request(&state, &addr, &headers);
     let default_name = detect_device_name(&addr, &headers);
     let name = body
         .name
@@ -1731,9 +2081,24 @@ async fn api_auth_register(
         }
     }
 
+    let name_len = name.chars().count();
+    if !(1..=40).contains(&name_len) {
+        return json_err(StatusCode::BAD_REQUEST, "Device name must be 1 to 40 characters");
+    }
+    let pw_len = password.chars().count();
+    if !(4..=64).contains(&pw_len) {
+        return json_err(StatusCode::BAD_REQUEST, "Device password must be 4 to 64 characters");
+    }
+    let pw_for_hash = password.clone();
+    let pw_hash = match tokio::task::spawn_blocking(move || devices::hash_password_argon2(&pw_for_hash)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
     let (dev, token) = {
         let mut dev_mgr = state.device_mgr.write().unwrap();
-        let dev = match dev_mgr.register_device(&name, &password, &ip) {
+        let dev = match dev_mgr.register_device_with_hash(&name, pw_hash, &ip) {
             Ok(d) => d,
             Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
         };
@@ -1745,7 +2110,6 @@ async fn api_auth_register(
 
     let approval_required = {
         let mut sec = state.security.write().unwrap();
-        sec.clear_failed_attempts(&ip);
         let needs_approval =
             !is_local && sec.policy.require_approval && !sec.approved_ips.contains(&ip);
         if needs_approval {
@@ -1792,10 +2156,11 @@ struct LoginReq {
 async fn api_auth_login(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<LoginReq>,
 ) -> Response {
     let ip = client_ip_str(&addr);
-    let is_local = is_local_ip(&addr);
+    let is_local = is_admin_request(&state, &addr, &headers);
     let password = body.password.unwrap_or_default();
 
     {
@@ -1817,11 +2182,7 @@ async fn api_auth_login(
         }
     }
 
-    let login_res = state
-        .device_mgr
-        .read()
-        .unwrap()
-        .verify_login(body.device_id.as_deref(), &password);
+    let login_res = verify_login_async(&state, body.device_id.clone(), password).await;
 
     match login_res {
         Ok(dev) => {
@@ -1836,7 +2197,6 @@ async fn api_auth_login(
 
             let approval_required = {
                 let mut sec = state.security.write().unwrap();
-                sec.clear_failed_attempts(&ip);
                 let needs_approval =
                     !is_local && sec.policy.require_approval && !sec.approved_ips.contains(&ip);
                 if needs_approval {
@@ -1943,11 +2303,7 @@ async fn api_auth_unlock_vault(
         }
     }
 
-    let verify_res = state
-        .device_mgr
-        .read()
-        .unwrap()
-        .verify_login(body.device_id.as_deref(), &password);
+    let verify_res = verify_login_async(&state, body.device_id.clone(), password).await;
 
     match verify_res {
         Ok(target_dev) => {
@@ -1966,7 +2322,6 @@ async fn api_auth_unlock_vault(
 
             {
                 let mut sec = state.security.write().unwrap();
-                sec.clear_failed_attempts(&caller.ip);
                 sec.log(
                     "info",
                     &caller.ip,
@@ -2072,7 +2427,7 @@ async fn api_auth_verify(
     Json(body): Json<PinVerifyReq>,
 ) -> Response {
     let ip = client_ip_str(&addr);
-    let is_local = is_local_ip(&addr);
+    let is_local = is_admin_request(&state, &addr, &headers);
     let dev_name = detect_device_name(&addr, &headers);
     let input = body.pin.unwrap_or_default().trim().to_string();
 
@@ -2092,7 +2447,6 @@ async fn api_auth_verify(
     }
 
     if !sec.policy.pin_enabled || ct_eq(&sec.pin, &input) {
-        sec.clear_failed_attempts(&ip);
         sec.qr_approved_ips.insert(ip.clone());
         sec.log(
             "info",
@@ -2155,7 +2509,7 @@ async fn api_auth_pair(
     Json(body): Json<PairReq>,
 ) -> Response {
     let ip = client_ip_str(&addr);
-    let is_local = is_local_ip(&addr);
+    let is_local = is_admin_request(&state, &addr, &headers);
     let dev_name = detect_device_name(&addr, &headers);
     let provided = body.token.unwrap_or_default().trim().to_string();
 
@@ -2172,7 +2526,6 @@ async fn api_auth_pair(
     }
 
     if !provided.is_empty() && ct_eq(&sec.pair_token, &provided) {
-        sec.clear_failed_attempts(&ip);
         sec.approved_ips.insert(ip.clone());
         sec.qr_approved_ips.insert(ip.clone());
         sec.pending_devices.remove(&ip);
@@ -2520,9 +2873,10 @@ struct GrantAllStorageReq {
 async fn api_storage_grant_all(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<GrantAllStorageReq>,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(
             StatusCode::FORBIDDEN,
             "Only the host Admin can grant or revoke All-Storage access",
@@ -2564,8 +2918,9 @@ async fn api_storage_grant_all(
 async fn api_admin_dashboard(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(
             StatusCode::FORBIDDEN,
             "Admin Dashboard is only accessible from the host laptop",
@@ -2749,9 +3104,10 @@ struct AdminTerminatePeerReq {
 async fn api_admin_terminate_peer(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<AdminTerminatePeerReq>,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(
             StatusCode::FORBIDDEN,
             "Only the host Admin can terminate peer sessions",
@@ -2791,8 +3147,9 @@ async fn api_admin_terminate_peer(
 async fn api_security_overview(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(
             StatusCode::FORBIDDEN,
             "Security Center is only accessible from the host laptop",
@@ -2857,9 +3214,10 @@ struct PolicyUpdateReq {
 async fn api_security_policy(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PolicyUpdateReq>,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(
             StatusCode::FORBIDDEN,
             "Only the host laptop can modify LAN security settings",
@@ -2867,7 +3225,29 @@ async fn api_security_policy(
     }
 
     if let Some(ref ap) = body.admin_password {
-        if let Err(e) = state.device_mgr.write().unwrap().set_admin_password(ap) {
+        let pw_len = ap.chars().count();
+        let new_hash = if pw_len == 0 {
+            None
+        } else if !(4..=64).contains(&pw_len) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Admin password must be 4 to 64 characters",
+            );
+        } else {
+            let pw_clone = ap.clone();
+            match tokio::task::spawn_blocking(move || devices::hash_password_argon2(&pw_clone)).await
+            {
+                Ok(Ok(h)) => Some(h),
+                Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        };
+        if let Err(e) = state
+            .device_mgr
+            .write()
+            .unwrap()
+            .set_admin_password_hash(new_hash)
+        {
             return json_err(StatusCode::BAD_REQUEST, &e);
         }
         let msg = if ap.is_empty() {
@@ -3018,9 +3398,10 @@ struct DeviceActionReq {
 async fn api_security_device(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<DeviceActionReq>,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(
             StatusCode::FORBIDDEN,
             "Only the host laptop can manage LAN devices",
@@ -3073,11 +3454,13 @@ struct LegacyPinReq {
 async fn api_security_pin_legacy(
     State(state): State<AppState>,
     addr: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<LegacyPinReq>,
 ) -> Response {
     api_security_policy(
         State(state),
         addr,
+        headers,
         Json(PolicyUpdateReq {
             pin_enabled: body.enabled,
             pin: if body.enabled == Some(false) { None } else { body.pin },
@@ -3217,7 +3600,7 @@ async fn api_qr(
     };
 
     // On laptop host, automatically embed the 1-tap secure pair token in the QR code!
-    let target = if is_local_ip(&addr) {
+    let target = if is_admin_request(&state, &addr, &headers) {
         let pair_tok = state.security.read().unwrap().pair_token.clone();
         if base_url.contains("?pair=") {
             base_url
@@ -3259,9 +3642,10 @@ struct PathBody {
 async fn api_open_folder(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PathBody>,
 ) -> Response {
-    if !is_local_ip(&addr) {
+    if !is_admin_request(&state, &addr, &headers) {
         return json_err(StatusCode::FORBIDDEN, "Only available on the host laptop");
     }
     let rel = body.path.unwrap_or_else(|| "Received".to_string());
@@ -3317,6 +3701,8 @@ async fn api_events(
     };
 
     let id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let viewer_id = caller.id.to_uppercase();
+    let viewer_is_admin = caller.is_local || viewer_id == ADMIN_ID;
     let dev = ConnectedDevice {
         id: caller.id,
         ip: caller.ip,
@@ -3335,7 +3721,7 @@ async fn api_events(
         id,
     };
 
-    let stream = async_stream::stream(rx, guard, stats);
+    let stream = async_stream::stream(state.clone(), rx, guard, stats, viewer_id, viewer_is_admin);
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
@@ -3346,15 +3732,18 @@ async fn api_events(
 }
 
 mod async_stream {
-    use super::{broadcast, DeviceGuard, Event, Infallible, Value};
+    use super::{broadcast, filter_sse_event, AppState, DeviceGuard, Event, Infallible, Value};
     use futures_util::Stream;
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
     pub fn stream(
+        state: AppState,
         mut rx: broadcast::Receiver<(String, String)>,
         guard: DeviceGuard,
         initial_devices: Value,
+        viewer_id: String,
+        viewer_is_admin: bool,
     ) -> impl Stream<Item = Result<Event, Infallible>> {
         let (tx, mrx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
         tokio::spawn(async move {
@@ -3367,7 +3756,24 @@ mod async_stream {
             loop {
                 match rx.recv().await {
                     Ok((ev, data)) => {
-                        if tx.send(Ok(Event::default().event(ev).data(data))).await.is_err() {
+                        let viewer_all_storage = viewer_is_admin
+                            || state
+                                .device_mgr
+                                .read()
+                                .unwrap()
+                                .has_all_storage_grant(&viewer_id);
+                        let filtered = filter_sse_event(
+                            &ev,
+                            &data,
+                            &viewer_id,
+                            viewer_is_admin,
+                            viewer_all_storage,
+                        );
+                        if tx
+                            .send(Ok(Event::default().event(ev).data(filtered)))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -3520,13 +3926,18 @@ async fn api_list_files(
         Err(resp) => return resp,
     };
 
+    let default_scope = if caller.is_local || caller.id == ADMIN_ID {
+        "received"
+    } else {
+        "my_received"
+    };
     let scope_raw = q
         .scope
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| q.section.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("received")
+        .unwrap_or(default_scope)
         .to_lowercase();
 
     let cat_param = q.category.unwrap_or_else(|| "all".to_string());
@@ -3940,12 +4351,24 @@ async fn api_list_files(
                 )
             }
         }
-        _ => (
-            state.received_dir.clone(),
-            "Received".to_string(),
-            "received".to_string(),
-            None,
-        ),
+        _ => {
+            if !caller.is_local && caller.id != ADMIN_ID && !caller.has_all_storage {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "Admin Received inbox is private. Use My Inbox or request All-Storage permission.",
+                        "allStorageRequired": true
+                    })),
+                )
+                    .into_response();
+            }
+            (
+                state.received_dir.clone(),
+                "Received".to_string(),
+                "received".to_string(),
+                None,
+            )
+        }
     };
 
     let cat_counts = match eff_scope.as_str() {
@@ -4400,6 +4823,7 @@ async fn api_upload_init(
         owner_id,
         direction,
         total_size,
+        ranges: RwLock::new(ByteRanges::default()),
         file,
         last_active: RwLock::new(Instant::now()),
     });
@@ -4463,7 +4887,7 @@ async fn api_upload_chunk(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    if let Err(resp) = enforce_lan_write(&state, &addr) {
+    if let Err(resp) = enforce_lan_write(&state, &addr, &headers) {
         return resp;
     }
     let session = {
@@ -4480,6 +4904,12 @@ async fn api_upload_chunk(
     if !caller.is_local && session.from_id != caller.id {
         return json_err(StatusCode::FORBIDDEN, "Upload session belongs to another device");
     }
+    if q.offset > session.total_size {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Chunk offset exceeds declared total file size",
+        );
+    }
     *session.last_active.write().unwrap() = Instant::now();
 
     let mut stream = body.into_data_stream();
@@ -4492,6 +4922,20 @@ async fn api_upload_chunk(
             Ok(b) => b,
             Err(e) => return json_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
+        let next_end = match q
+            .offset
+            .checked_add(total_chunk_bytes)
+            .and_then(|v| v.checked_add(piece.len() as u64))
+        {
+            Some(v) if v <= session.total_size => v,
+            _ => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Chunk writes beyond declared total file size",
+                );
+            }
+        };
+        let _ = next_end;
         total_chunk_bytes += piece.len() as u64;
         batch.extend_from_slice(&piece);
 
@@ -4523,6 +4967,19 @@ async fn api_upload_chunk(
         }
     }
 
+    let chunk_end = q.offset.saturating_add(total_chunk_bytes);
+    if !session
+        .ranges
+        .write()
+        .unwrap()
+        .add(q.offset, chunk_end, session.total_size)
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Chunk range exceeds declared total file size",
+        );
+    }
+
     *session.last_active.write().unwrap() = Instant::now();
     Json(json!({ "ok": true, "bytes": total_chunk_bytes })).into_response()
 }
@@ -4545,10 +5002,21 @@ async fn api_upload_complete(
     };
     {
         let map = state.chunked_uploads.read().unwrap();
-        if let Some(sess) = map.get(&body.upload_id) {
-            if !caller.is_local && sess.from_id != caller.id {
-                return json_err(StatusCode::FORBIDDEN, "Upload session belongs to another device");
-            }
+        let Some(sess) = map.get(&body.upload_id) else {
+            return json_err(StatusCode::NOT_FOUND, "Upload session not found");
+        };
+        if !caller.is_local && sess.from_id != caller.id {
+            return json_err(StatusCode::FORBIDDEN, "Upload session belongs to another device");
+        }
+        if !sess.ranges.read().unwrap().complete(sess.total_size) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Upload is incomplete: missing chunk byte ranges",
+                    "incomplete": true
+                })),
+            )
+                .into_response();
         }
     }
     let session = state
@@ -4698,6 +5166,7 @@ fn collect_zip_entries_sync(abs: &Path, prefix: &str, out: &mut Vec<ZipEntry>) {
             abs_path: abs.to_path_buf(),
             zip_name: prefix.to_string(),
             mtime: meta.modified().unwrap_or(SystemTime::now()),
+            size: meta.len(),
         });
     } else if meta.is_dir() {
         if let Ok(entries) = std::fs::read_dir(abs) {
@@ -4848,6 +5317,10 @@ async fn api_download(
         .await
         .unwrap_or_default();
 
+        if let Err(msg) = validate_zip32_limits(&entries) {
+            return json_err(StatusCode::PAYLOAD_TOO_LARGE, &msg);
+        }
+
         let rx = spawn_zip_stream(entries);
         let stream = receiver_to_stream(rx);
         let disp = encode_content_disposition(&format!("{}.zip", folder_name), false);
@@ -4967,6 +5440,9 @@ async fn api_zip_download(
 
     if entries.is_empty() {
         return json_err(StatusCode::NOT_FOUND, "No valid files found");
+    }
+    if let Err(msg) = validate_zip32_limits(&entries) {
+        return json_err(StatusCode::PAYLOAD_TOO_LARGE, &msg);
     }
 
     let rx = spawn_zip_stream(entries);
@@ -5211,7 +5687,7 @@ async fn api_add_note(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    if let Err(resp) = enforce_lan_write(&state, &addr) {
+    if let Err(resp) = enforce_lan_write(&state, &addr, &headers) {
         return resp;
     }
     let text = body.text.unwrap_or_default().trim().to_string();
@@ -5245,7 +5721,7 @@ async fn api_delete_note(
     if let Err(resp) = enforce_access(&state, &addr, &headers) {
         return resp;
     }
-    if let Err(resp) = enforce_lan_delete(&state, &addr) {
+    if let Err(resp) = enforce_lan_delete(&state, &addr, &headers) {
         return resp;
     }
     {
@@ -5349,6 +5825,22 @@ async fn main() {
 
     let (sse_tx, _) = broadcast::channel::<(String, String)>(256);
 
+    let admin_token = std::env::var("LOCALDROP_ADMIN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16)
+        .unwrap_or_else(|| random_hex(24));
+
+    let allowed_hosts: Vec<String> = std::env::var("LOCALDROP_ALLOWED_HOSTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let state = AppState {
         received_dir: received_dir.clone(),
         shared_dir: shared_dir.clone(),
@@ -5358,6 +5850,8 @@ async fn main() {
         notes_file,
         profile_dir: profile_dir.clone(),
         port: active_port,
+        admin_token: admin_token.clone(),
+        allowed_hosts,
         sse_tx,
         security: Arc::new(RwLock::new(security_mgr)),
         device_mgr: Arc::new(RwLock::new(device_mgr)),
@@ -5396,7 +5890,7 @@ async fn main() {
     });
 
     let app = Router::new()
-        .route("/", get(|st| serve_static(st, None)))
+        .route("/", get(serve_index))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/register", post(api_auth_register))
         .route("/api/auth/login", post(api_auth_login))
@@ -5438,7 +5932,10 @@ async fn main() {
         .merge(messaging::router())
         .route("/{*path}", get(|st, p| serve_static(st, Some(p))))
         .layer(DefaultBodyLimit::disable())
-        .layer(middleware::from_fn(security_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
         .with_state(state);
 
     let ifaces = net::get_lan_interfaces(active_port);
@@ -5451,7 +5948,7 @@ async fn main() {
     println!("===============================================================");
     println!("   LocalDrop [RUST TURBO + MULTI-DEVICE VAULTS] — Live!");
     println!("===============================================================");
-    println!("   Laptop URL : http://localhost:{}", active_port);
+    println!("   Laptop URL : http://localhost:{}/?admin={}", active_port, admin_token);
     println!("   Mobile URL : {}   <-- Open on Phone!", primary_url);
     if startup_pin_on {
         println!(
@@ -5488,4 +5985,362 @@ async fn main() {
     )
     .await
     .expect("Server error");
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn make_test_state(tmp: &Path) -> AppState {
+        let _ = std::fs::create_dir_all(tmp.join("Received"));
+        let _ = std::fs::create_dir_all(tmp.join("Shared"));
+        let _ = std::fs::create_dir_all(tmp.join("Personal"));
+        let _ = std::fs::create_dir_all(tmp.join("Devices"));
+        let _ = std::fs::create_dir_all(tmp.join("Profile"));
+        let (sse_tx, _) = broadcast::channel(16);
+        AppState {
+            received_dir: tmp.join("Received"),
+            shared_dir: tmp.join("Shared"),
+            personal_dir: tmp.join("Personal"),
+            devices_dir: tmp.join("Devices"),
+            public_dir: tmp.join("public"),
+            notes_file: tmp.join(".localdrop_notes.json"),
+            profile_dir: tmp.join("Profile"),
+            port: 8080,
+            admin_token: "test_admin_token_0123456789abcdef".to_string(),
+            allowed_hosts: vec!["localdrop.lan".to_string()],
+            sse_tx,
+            security: Arc::new(RwLock::new(SecurityManager::new(None))),
+            device_mgr: Arc::new(RwLock::new(DeviceManager::load(
+                tmp.join(".localdrop_devices.json"),
+                "TestHost".to_string(),
+            ))),
+            exchange: Arc::new(RwLock::new(ExchangeTracker::load(
+                tmp.join(".localdrop_file_meta.json"),
+                tmp.join(".localdrop_exchanges.json"),
+            ))),
+            messaging: Arc::new(RwLock::new(messaging::MessagingStore::load(
+                tmp.join(".localdrop_contacts.json"),
+                tmp.join(".localdrop_messages.jsonl"),
+            ))),
+            notes: Arc::new(RwLock::new(Vec::new())),
+            devices: Arc::new(RwLock::new(HashMap::new())),
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            chunked_uploads: Arc::new(RwLock::new(HashMap::new())),
+            stats_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "localdrop_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bug01_admin_requires_loopback_and_cookie() {
+        let tmp = temp_test_dir("bug01");
+        let state = make_test_state(&tmp);
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55555);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 55555);
+
+        let empty = HeaderMap::new();
+        assert!(!is_admin_request(&state, &loopback, &empty));
+
+        let mut wrong_cookie = HeaderMap::new();
+        wrong_cookie.insert(
+            header::COOKIE,
+            HeaderValue::from_static("ld_admin=wrong_token_value"),
+        );
+        assert!(!is_admin_request(&state, &loopback, &wrong_cookie));
+
+        let mut valid_cookie = HeaderMap::new();
+        valid_cookie.insert(header::COOKIE, build_admin_cookie(&state.admin_token));
+        assert!(is_admin_request(&state, &loopback, &valid_cookie));
+        assert!(!is_admin_request(&state, &remote, &valid_cookie));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug02_host_allowlist_blocks_dns_rebinding() {
+        let extra = vec!["my-pc.local".to_string()];
+        assert!(host_allowed("localhost", &extra));
+        assert!(host_allowed("localhost:8080", &extra));
+        assert!(host_allowed("127.0.0.1:8080", &extra));
+        assert!(host_allowed("192.168.1.15:8080", &extra));
+        assert!(host_allowed("[::1]:8080", &extra));
+        assert!(host_allowed("my-pc.local:8080", &extra));
+        assert!(!host_allowed("", &extra));
+        assert!(!host_allowed("evil.com:8080", &extra));
+        assert!(!host_allowed("localhost.evil.com", &extra));
+    }
+
+    #[test]
+    fn bug03_lockout_persists_until_expiry() {
+        let mut sec = SecurityManager::new(None);
+        let ip = "192.168.1.99";
+        for i in 1..security::MAX_FAILED_ATTEMPTS {
+            let (cnt, locked) = sec.record_failed_attempt(ip);
+            assert_eq!(cnt, i);
+            assert!(locked.is_none());
+        }
+        let (cnt, locked) = sec.record_failed_attempt(ip);
+        assert_eq!(cnt, security::MAX_FAILED_ATTEMPTS);
+        assert!(locked.is_some());
+        assert!(sec.lockout_remaining_secs(ip).is_some());
+
+        // Host unblock clears lockout cleanly
+        sec.unblock_ip(ip);
+        assert!(sec.lockout_remaining_secs(ip).is_none());
+
+        // Stale record older than LOCKOUT_DURATION resets before incrementing
+        sec.failed_attempts.insert(
+            ip.to_string(),
+            security::FailedAttemptRecord {
+                count: 4,
+                locked_until: None,
+                last: Instant::now() - security::LOCKOUT_DURATION - Duration::from_secs(1),
+            },
+        );
+        let (cnt_after_expiry, locked_after_expiry) = sec.record_failed_attempt(ip);
+        assert_eq!(cnt_after_expiry, 1);
+        assert!(locked_after_expiry.is_none());
+    }
+
+    #[test]
+    fn bug04_admin_received_is_private_to_non_admin() {
+        let tmp = temp_test_dir("bug04");
+        let state = make_test_state(&tmp);
+        let empty = HashSet::new();
+
+        // Non-admin without All-Storage cannot read Admin Received
+        let res = enforce_device_path_permission(
+            &state,
+            "LD-1234",
+            false,
+            false,
+            &empty,
+            "Received/secret.pdf",
+            PathOp::Read,
+        );
+        assert_eq!(res.unwrap_err().status(), StatusCode::FORBIDDEN);
+
+        // Non-admin with All-Storage CAN read Admin Received
+        assert!(enforce_device_path_permission(
+            &state,
+            "LD-1234",
+            false,
+            true,
+            &empty,
+            "Received/secret.pdf",
+            PathOp::Read,
+        )
+        .is_ok());
+
+        // Non-admin CAN still upload into Admin Received and read Shared
+        assert!(enforce_device_path_permission(
+            &state,
+            "LD-1234",
+            false,
+            false,
+            &empty,
+            "Received/upload.pdf",
+            PathOp::Write,
+        )
+        .is_ok());
+        assert!(enforce_device_path_permission(
+            &state,
+            "LD-1234",
+            false,
+            false,
+            &empty,
+            "Shared/public.pdf",
+            PathOp::Read,
+        )
+        .is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug05_file_responses_hardened_against_xss() {
+        let mut js_hdrs = HeaderMap::new();
+        js_hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        );
+        harden_file_response_headers("/api/files/preview", &mut js_hdrs);
+        assert_eq!(
+            js_hdrs.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "text/plain; charset=utf-8"
+        );
+
+        for mime in ["text/html; charset=utf-8", "image/svg+xml", "application/xml"] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            harden_file_response_headers("/api/files/download", &mut hdrs);
+            assert_eq!(
+                hdrs.get(header::CONTENT_SECURITY_POLICY)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "sandbox"
+            );
+        }
+
+        // Non-file routes untouched
+        let mut api_hdrs = HeaderMap::new();
+        api_hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        harden_file_response_headers("/", &mut api_hdrs);
+        assert!(api_hdrs.get(header::CONTENT_SECURITY_POLICY).is_none());
+    }
+
+    #[test]
+    fn bug06_sse_events_scoped_by_viewer() {
+        let priv_upload = json!({
+            "action": "upload",
+            "path": "Received/secret.pdf",
+            "section": "received",
+            "fromId": "LD-1111",
+            "toId": "ADMIN",
+            "name": "secret.pdf"
+        })
+        .to_string();
+
+        assert_eq!(
+            filter_sse_event("files", &priv_upload, "LD-9999", false, false),
+            "{}"
+        );
+        assert_eq!(
+            filter_sse_event("files", &priv_upload, "LD-1111", false, false),
+            priv_upload
+        );
+        assert_eq!(
+            filter_sse_event("files", &priv_upload, "ADMIN", true, false),
+            priv_upload
+        );
+        assert_eq!(
+            filter_sse_event("files", &priv_upload, "LD-9999", false, true),
+            priv_upload
+        );
+
+        let shared_upload = json!({
+            "action": "upload",
+            "path": "Shared/brochure.pdf",
+            "section": "shared",
+            "fromId": "ADMIN",
+            "toId": "ALL"
+        })
+        .to_string();
+        assert_eq!(
+            filter_sse_event("files", &shared_upload, "LD-9999", false, false),
+            shared_upload
+        );
+    }
+
+    #[test]
+    fn bug07_argon2_hash_and_legacy_upgrade() {
+        let argon_hash = devices::hash_password_argon2("super-secret-123").unwrap();
+        assert!(argon_hash.starts_with(devices::ARGON2_PREFIX));
+        assert_eq!(
+            devices::verify_password_hash("", &argon_hash, "super-secret-123"),
+            (true, false)
+        );
+        assert_eq!(
+            devices::verify_password_hash("", &argon_hash, "wrong-password"),
+            (false, false)
+        );
+
+        let legacy_salt = "deadbeef";
+        let legacy_hash = devices::hash_password_legacy(legacy_salt, "legacy-pass");
+        assert_eq!(
+            devices::verify_password_hash(legacy_salt, &legacy_hash, "legacy-pass"),
+            (true, true)
+        );
+        assert_eq!(
+            devices::verify_password_hash(legacy_salt, &legacy_hash, "bad-pass"),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn bug08_byte_ranges_reject_gaps_and_oob() {
+        let mut r = ByteRanges::default();
+        assert!(!r.add(5, 12, 10)); // out of bounds
+        assert!(!r.add(6, 4, 10)); // inverted
+        assert!(r.add(0, 4, 10));
+        assert!(r.add(8, 10, 10));
+        assert!(!r.complete(10)); // gap [4, 8)
+        assert!(r.add(4, 8, 10));
+        assert!(r.complete(10));
+
+        let empty = ByteRanges::default();
+        assert!(empty.complete(0));
+        assert!(!empty.complete(1));
+    }
+
+    #[test]
+    fn bug09_zip32_limits_enforced() {
+        let ok_entry = ZipEntry {
+            abs_path: PathBuf::from("a"),
+            zip_name: "a.bin".to_string(),
+            mtime: SystemTime::now(),
+            size: 1024,
+        };
+        assert_eq!(validate_zip32_limits(&[ok_entry.clone()]).unwrap(), 1024);
+
+        let huge_entry = ZipEntry {
+            size: zip_stream::MAX_ZIP32_BYTES + 1,
+            ..ok_entry.clone()
+        };
+        assert!(validate_zip32_limits(&[huge_entry]).is_err());
+
+        let too_many: Vec<ZipEntry> = (0..=zip_stream::MAX_ZIP32_ENTRIES)
+            .map(|_| ZipEntry {
+                size: 0,
+                ..ok_entry.clone()
+            })
+            .collect();
+        assert!(validate_zip32_limits(&too_many).is_err());
+    }
+
+    #[test]
+    fn bug10_atomic_write_replaces_safely_without_leftover_tmp() {
+        let tmp = temp_test_dir("bug10");
+        let target = tmp.join("state.json");
+        devices::atomic_write(&target, br#"{"v":1}"#).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), br#"{"v":1}"#);
+
+        devices::atomic_write(&target, br#"{"v":2,"ok":true}"#).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), br#"{"v":2,"ok":true}"#);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ipv6_loopback_admin_check() {
+        let tmp = temp_test_dir("bug01_v6");
+        let state = make_test_state(&tmp);
+        let loopback_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 44444);
+        let mut valid_cookie = HeaderMap::new();
+        valid_cookie.insert(header::COOKIE, build_admin_cookie(&state.admin_token));
+        assert!(is_admin_request(&state, &loopback_v6, &valid_cookie));
+        assert!(!is_admin_request(&state, &loopback_v6, &HeaderMap::new()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

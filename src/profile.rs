@@ -174,28 +174,29 @@ async fn api_profile_password(
     };
 
     // Remote callers must prove the current password (with the shared lockout);
-    // the host laptop is trusted by loopback identity.
+    // the host laptop is trusted by admin token + loopback identity.
     if !caller.is_local {
-        let mut sec = state.security.write().unwrap();
-        if let Some(secs) = sec.lockout_remaining_secs(&caller.ip) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": format!("Too many failed attempts. Try again in {} seconds.", secs),
-                    "lockoutSeconds": secs
-                })),
-            )
-                .into_response();
+        {
+            let mut sec = state.security.write().unwrap();
+            if let Some(secs) = sec.lockout_remaining_secs(&caller.ip) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!("Too many failed attempts. Try again in {} seconds.", secs),
+                        "lockoutSeconds": secs
+                    })),
+                )
+                    .into_response();
+            }
         }
-        let current = body.current_password.as_deref().unwrap_or("");
-        let verify = state
-            .device_mgr
-            .read()
-            .unwrap()
-            .verify_login(Some(&caller.id), current);
+        let current = body.current_password.as_deref().unwrap_or("").to_string();
+        let verify = crate::verify_login_async(&state, Some(caller.id.clone()), current).await;
         if verify.is_err() {
-            let (attempts, locked_secs) = sec.record_failed_attempt(&caller.ip);
-            drop(sec);
+            let (attempts, locked_secs) = state
+                .security
+                .write()
+                .unwrap()
+                .record_failed_attempt(&caller.ip);
             broadcast(&state, "security", json!({ "audit": true }));
             if let Some(secs) = locked_secs {
                 return (
@@ -217,14 +218,25 @@ async fn api_profile_password(
             )
                 .into_response();
         }
-        sec.clear_failed_attempts(&caller.ip);
     }
+
+    let next_len = next.chars().count();
+    if !(4..=64).contains(&next_len) {
+        return json_err(StatusCode::BAD_REQUEST, "Password must be 4 to 64 characters");
+    }
+    let next_pw = next.to_string();
+    let hash_res = tokio::task::spawn_blocking(move || crate::devices::hash_password_argon2(&next_pw)).await;
+    let new_hash = match hash_res {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
 
     if let Err(e) = state
         .device_mgr
         .write()
         .unwrap()
-        .set_password_direct(&caller.id, next)
+        .apply_password_hash(&caller.id, new_hash)
     {
         return json_err(StatusCode::BAD_REQUEST, &e);
     }
