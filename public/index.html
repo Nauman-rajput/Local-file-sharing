@@ -1,0 +1,1058 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>LocalDrop Rust — Local IP File Sharing</title>
+  <meta name="theme-color" content="#0b1120" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Full-Window Drag Overlay -->
+  <div id="dragOverlay" class="drag-overlay hidden" aria-hidden="true">
+    <div class="drag-overlay-box">
+      <div class="drag-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="17 8 12 3 7 8"/>
+          <line x1="12" y1="3" x2="12" y2="15"/>
+        </svg>
+      </div>
+      <h2>Drop files or folders to share</h2>
+      <p>Instantly uploaded to your laptop over local Wi-Fi</p>
+    </div>
+  </div>
+
+  <!-- Multi-Device Identity Onboarding / Password Unlock / Approval / Blocked Screen -->
+  <div id="pinScreen" class="pin-screen hidden">
+    <div class="pin-card auth-card">
+      <div class="brand-badge large">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+          <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+        </svg>
+      </div>
+      <h2 id="lockTitle">Connect to LocalDrop</h2>
+      <p id="lockSubtitle" class="muted">Create your unique Device ID with a password, or unlock an existing ID from any device on this Wi-Fi.</p>
+
+      <!-- 2-Tab Auth Switcher -->
+      <div id="authGateTabs" class="auth-tabs" role="tablist">
+        <button type="button" class="auth-tab active" data-auth-tab="register" role="tab" aria-selected="true">New Device</button>
+        <button type="button" class="auth-tab" data-auth-tab="login" role="tab" aria-selected="false">Unlock Existing ID</button>
+      </div>
+
+      <!-- Tab 1: New Device Registration -->
+      <form id="registerForm" class="auth-form">
+        <div class="field-group">
+          <label for="regDeviceName">Device Name</label>
+          <input id="regDeviceName" type="text" maxlength="40" placeholder="e.g. Android Phone, iPhone, Laptop" autocomplete="off" required />
+        </div>
+        <div class="field-group">
+          <label for="regPassword">Set Your Password</label>
+          <div class="pw-field-wrap">
+            <input id="regPassword" type="password" minlength="4" maxlength="64" placeholder="Min 4 characters" autocomplete="new-password" required />
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="regPassword" aria-label="Show password" title="Show/hide password">👁</button>
+          </div>
+        </div>
+        <div id="regJoinPinGroup" class="field-group hidden">
+          <label for="regJoinPin">LAN Join PIN (shown on laptop)</label>
+          <input id="regJoinPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="6-Digit PIN" autocomplete="off" />
+        </div>
+        <button id="btnRegisterSubmit" type="submit" class="btn btn-primary btn-block">Create My Device ID</button>
+      </form>
+
+      <!-- Tab 2: Unlock Existing ID -->
+      <form id="loginForm" class="auth-form hidden">
+        <div class="field-group">
+          <label for="loginDeviceId">Device ID <span class="muted">(optional)</span></label>
+          <input id="loginDeviceId" type="text" maxlength="20" placeholder="Device ID (optional, e.g. LD-4829)" autocomplete="off" />
+        </div>
+        <div class="field-group">
+          <label for="loginPassword">Password</label>
+          <div class="pw-field-wrap">
+            <input id="loginPassword" type="password" maxlength="64" placeholder="Enter your device password" autocomplete="current-password" required />
+            <button type="button" class="pw-toggle-btn" data-toggle-pw="loginPassword" aria-label="Show password" title="Show/hide password">👁</button>
+          </div>
+        </div>
+        <p class="muted small-text auth-hint">Tip: Leave Device ID blank to unlock automatically using your password alone.</p>
+        <button id="btnLoginSubmit" type="submit" class="btn btn-primary btn-block">Unlock ID</button>
+      </form>
+
+      <div id="approvalWaitBox" class="approval-wait hidden">
+        <div class="spinner"></div>
+        <p class="small-text">Waiting for approval on the laptop host...</p>
+      </div>
+      <p id="pinVerifyError" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="appShell" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <button id="btnSidebarToggle" class="icon-btn sidebar-toggle-btn" type="button" aria-label="Open menu" title="Menu">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:20px;height:20px;">
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <line x1="3" y1="12" x2="21" y2="12"/>
+              <line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <div class="brand">
+            <div class="brand-badge">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+                <path d="M2 17l10 5 10-5"/>
+                <path d="M2 12l10 5 10-5"/>
+              </svg>
+            </div>
+            <div>
+              <h1 class="brand-title">LocalDrop <span class="pill-badge" style="vertical-align:middle;margin-left:4px;">RUST</span></h1>
+              <div class="brand-sub">
+                <span id="liveDot" class="live-dot"></span>
+                <span id="deviceCountLabel">Connecting...</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <!-- Notification Bell Center -->
+          <div class="notif-wrap">
+            <button id="notifBellBtn" class="icon-btn notif-bell-btn" type="button" aria-label="Notifications" title="Notifications">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:19px;height:19px;">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+              </svg>
+              <span id="notifBellBadge" class="notif-badge hidden">0</span>
+            </button>
+
+            <div id="notifDropdown" class="notif-dropdown hidden" role="dialog" aria-label="Notifications">
+              <div class="notif-head">
+                <strong>Notifications</strong>
+                <div class="notif-head-actions">
+                  <button id="btnNotifMarkRead" class="btn btn-xs btn-ghost" type="button">Mark all read</button>
+                  <button id="btnNotifClear" class="btn btn-xs btn-ghost" type="button">Clear</button>
+                </div>
+              </div>
+              <div id="notifFilterBar" class="notif-filters">
+                <button type="button" class="notif-filter active" data-notif-filter="all">All</button>
+                <button type="button" class="notif-filter" data-notif-filter="approval">Approvals</button>
+                <button type="button" class="notif-filter" data-notif-filter="message">Messages</button>
+                <button type="button" class="notif-filter" data-notif-filter="transfer">Transfers</button>
+              </div>
+              <div class="notif-scroll">
+                <div id="notifApprovalsSection" class="notif-approvals-section hidden"></div>
+                <div id="notifList" class="notif-list"></div>
+                <div id="notifEmpty" class="notif-empty hidden">All caught up! No notifications yet.</div>
+              </div>
+            </div>
+          </div>
+
+          <button id="myIdentityBadge" class="identity-badge hidden" type="button" title="Open Profile &amp; Settings">
+            <span id="myTopbarAvatar" class="avatar-circle avatar-xs">?</span>
+            <span id="myNameText" class="identity-name hide-xs">—</span>
+            <span id="myIdText" class="identity-id-pill">ID: —</span>
+          </button>
+
+          <button id="btnOpenUnlockVault" class="btn btn-glass btn-sm mobile-hide-topbar" type="button" title="Unlock another Device ID's Vault by Password">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
+            </svg>
+            <span class="hide-md">Unlock ID</span>
+          </button>
+
+          <button id="btnQrModal" class="btn btn-glass" title="Connect Mobile (QR & Local IP)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+              <rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/>
+            </svg>
+            <span class="hide-md">Connect Mobile</span>
+          </button>
+
+          <button id="btnPinSettings" class="btn btn-glass hidden mobile-hide-topbar" title="LAN Security Center">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            <span id="pinBtnLabel" class="hide-md">Security</span>
+            <span id="pendingBadge" class="tab-badge danger-badge hidden">0</span>
+          </button>
+
+          <button id="btnOpenFolder" class="btn btn-glass hidden mobile-hide-topbar" title="Open Shared Folder on Laptop">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            </svg>
+            <span class="hide-md">Open Folder</span>
+          </button>
+
+          <button id="btnLogout" class="btn btn-danger btn-sm hidden mobile-hide-topbar" type="button" title="Logout / Switch Device ID">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+              <polyline points="16 17 21 12 16 7"/>
+              <line x1="21" y1="12" x2="9" y2="12"/>
+            </svg>
+            <span class="hide-md">Logout</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Sidebar + Main Workspace Layout -->
+    <div class="app-layout">
+      <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+      <aside id="sidePanel" class="side-panel" aria-label="Main navigation">
+        <div class="side-panel-head">
+          <span class="side-panel-title">Navigation</span>
+          <button id="btnSidebarClose" class="icon-btn side-close-btn" type="button" aria-label="Close menu">&times;</button>
+        </div>
+
+        <div class="side-nav-group">
+          <div class="side-nav-label">Main</div>
+          <button type="button" class="side-nav-item active" data-tab="home" aria-selected="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+              <polyline points="9 22 9 12 15 12 15 22"/>
+            </svg>
+            <span class="side-nav-text">Home</span>
+          </button>
+        </div>
+
+        <div class="side-nav-group">
+          <div class="side-nav-label">Files &amp; Storage</div>
+          <button type="button" class="side-nav-item" data-tab="received" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span class="side-nav-text">Received</span>
+            <span id="receivedCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+          <button type="button" class="side-nav-item" data-tab="shared" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+            <span class="side-nav-text">Shared</span>
+            <span id="sharedCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+          <button id="tabBtnMyReceived" type="button" class="side-nav-item hidden" data-tab="my_received" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/>
+              <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
+            </svg>
+            <span id="myReceivedLabel" class="side-nav-text">My Inbox</span>
+            <span id="myReceivedCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+          <button id="tabBtnMyShared" type="button" class="side-nav-item hidden" data-tab="my_shared" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+              <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+            </svg>
+            <span id="mySharedLabel" class="side-nav-text">My Vault</span>
+            <span id="mySharedCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+          <button id="tabBtnVaults" type="button" class="side-nav-item" data-tab="vault" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+              <path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+            </svg>
+            <span class="side-nav-text">Vaults</span>
+            <span id="vaultsCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+          <button id="tabBtnPersonal" type="button" class="side-nav-item" data-tab="personal" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            <span class="side-nav-text">Personal</span>
+            <span id="personalCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+          <button id="tabBtnAllStorage" type="button" class="side-nav-item" data-tab="all_storage" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3"/>
+              <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>
+              <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+            </svg>
+            <span class="side-nav-text">Library</span>
+            <span id="allStorageCountBadge" class="tab-badge side-badge">0</span>
+          </button>
+        </div>
+
+        <div class="side-nav-group">
+          <div class="side-nav-label">Communication</div>
+          <button id="tabBtnMessages" type="button" class="side-nav-item" data-tab="messages" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+            <span class="side-nav-text">Messages</span>
+            <span id="messagesUnreadBadge" class="tab-badge danger-badge side-badge hidden">0</span>
+          </button>
+          <button type="button" class="side-nav-item" data-tab="clipboard" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+              <rect x="8" y="2" width="8" height="4" rx="1"/>
+            </svg>
+            <span class="side-nav-text">Quick Text</span>
+            <span id="notesCountBadge" class="tab-badge side-badge hidden">0</span>
+          </button>
+        </div>
+
+        <div class="side-nav-group">
+          <div class="side-nav-label">System</div>
+          <button id="tabBtnAdminMonitor" type="button" class="side-nav-item hidden" data-tab="admin_monitor" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 12h4l3-9 4 18 3-9h6"/>
+            </svg>
+            <span class="side-nav-text">Server Monitor</span>
+            <span id="adminMonitorBadge" class="tab-badge danger-badge side-badge hidden">0</span>
+          </button>
+          <button id="navBtnProfile" type="button" class="side-nav-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+              <circle cx="12" cy="7" r="4"/>
+            </svg>
+            <span class="side-nav-text">Profile</span>
+          </button>
+          <button id="navBtnSettings" type="button" class="side-nav-item" data-open-settings="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+            <span class="side-nav-text">Settings</span>
+          </button>
+        </div>
+
+        <div class="side-panel-footer">
+          <div id="sidebarStorageNote" class="muted small-text">LocalDrop · LAN Ready</div>
+        </div>
+      </aside>
+
+      <main class="container main-content">
+        <!-- Live Incoming Peer-to-Peer Consent Alert Banner -->
+        <div id="peerConsentBanner" class="peer-consent-banner hidden"></div>
+
+        <!-- Live Pending Device Approval Alert (Laptop Host Only) -->
+        <div id="pendingAlertBar" class="pending-alert hidden"></div>
+
+        <!-- Live All-Storage Permission Request Alert (Laptop Host Only) -->
+        <div id="allStorageAlertBar" class="all-storage-alert hidden"></div>
+
+        <!-- LAN Safety Notice Banner (Mobile Only when Protected / Read-Only) -->
+        <div id="lanSafetyBanner" class="safety-banner hidden"></div>
+
+        <!-- HOME PAGE DASHBOARD -->
+        <section id="tabHome" class="tab-panel active">
+          <!-- Connection Banner Card -->
+          <section class="connect-banner">
+            <div class="connect-info">
+              <div class="connect-eyebrow">
+                <span class="pill-badge">SAME WI-FI / HOTSPOT</span>
+                <span id="hostNameText" class="muted">Laptop Host</span>
+              </div>
+              <div class="url-row">
+                <code id="lanUrlText" class="lan-url">http://...</code>
+                <button id="btnCopyUrl" class="btn btn-sm btn-secondary">Copy IP</button>
+                <select id="ifaceSelect" class="iface-select hidden" aria-label="Network interface"></select>
+              </div>
+              <p class="connect-hint">
+                Open this address in your mobile browser (or scan the QR code) to send &amp; receive any file — photos, videos, APKs, PDFs, ZIPs, or full folders.
+              </p>
+              <div class="stats-row">
+                <span id="statFiles" class="stat-chip">0 files</span>
+                <span id="statSize" class="stat-chip">0 B used</span>
+                <span id="statDisk" class="stat-chip hidden">— free</span>
+                <span id="statPinChip" class="stat-chip pin-chip hidden">PIN: —</span>
+              </div>
+            </div>
+            <button id="qrPreviewBtn" class="qr-thumb" title="Click to enlarge QR code">
+              <img id="qrThumbImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="Scan to connect mobile" />
+              <span>Scan on Phone</span>
+            </button>
+          </section>
+
+          <!-- Home Quick Access Cards -->
+          <section class="home-section">
+            <div class="home-section-head">
+              <h3>Quick Access</h3>
+              <span class="muted small-text">Jump straight to any folder or tool</span>
+            </div>
+            <div id="homeQuickGrid" class="home-quick-grid"></div>
+          </section>
+
+          <!-- Connected Devices & Peer-to-Peer Mesh Strip -->
+          <section id="peerDevicesPanel" class="peer-panel">
+            <div class="peer-panel-header">
+              <div class="peer-panel-title">
+                <span class="peer-mesh-dot"></span>
+                <h3>Connected Devices &amp; Peer Mesh</h3>
+                <span id="peerOnlineCountBadge" class="pill-badge">1 online</span>
+              </div>
+              <button id="btnMeshUnlockVault" class="btn btn-xs btn-secondary" type="button">
+                🔑 Unlock Any ID by Password
+              </button>
+            </div>
+            <div id="peerDevicesGrid" class="peer-grid"></div>
+            <div id="peerMeshFooter" class="peer-mesh-footer hidden"></div>
+          </section>
+
+          <!-- Home Recent Activity -->
+          <section id="homeRecentCard" class="home-recent-card">
+            <div class="home-section-head">
+              <h3>Recent Activity</h3>
+              <button id="btnHomeOpenNotifs" class="btn btn-xs btn-secondary" type="button">View Notifications</button>
+            </div>
+            <div id="homeRecentList" class="home-recent-list"></div>
+          </section>
+        </section>
+
+        <!-- Unlocked Vault Selector Pills (shown when viewing Unlocked Vaults) -->
+        <div id="unlockedVaultsBar" class="unlocked-vaults-bar hidden"></div>
+
+        <!-- Admin User-Files Inspector Bar (shown when Admin inspects a specific user's files) -->
+        <div id="userFilesInspectorBar" class="inspector-bar hidden"></div>
+
+        <!-- TAB 1: FILES -->
+        <section id="tabFiles" class="tab-panel hidden">
+        <!-- All-Storage Permission Gate (Non-Approved LAN Devices) -->
+        <div id="allStorageGate" class="storage-gate-card hidden">
+          <div class="storage-gate-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3"/>
+              <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>
+              <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+            </svg>
+          </div>
+          <h3>All-Storage Access Requires Admin Approval</h3>
+          <p class="muted">Full server storage across all Device IDs requires Admin approval on the laptop.</p>
+          <div id="allStorageGateRequestBox" class="storage-gate-actions">
+            <button id="btnRequestAllStorage" class="btn btn-primary" type="button">
+              🔑 Request Admin Permission
+            </button>
+          </div>
+          <div id="allStorageGatePendingBox" class="storage-gate-pending hidden">
+            <div class="spinner"></div>
+            <p class="storage-gate-wait-text">⏳ Waiting for Admin approval on laptop...</p>
+            <button id="btnCheckAllStorageStatus" class="btn btn-xs btn-secondary" type="button">Check Status</button>
+          </div>
+        </div>
+
+        <!-- Upload Dropzone -->
+        <div id="dropzone" class="dropzone">
+          <input id="fileInput" type="file" multiple hidden />
+          <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
+          <div class="dropzone-content">
+            <div class="upload-icon-circle">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <div class="dropzone-text">
+              <h3 id="dropzoneTitle">Send Any File — Auto-Sorted into Categories</h3>
+              <p id="dropzoneSub">Files auto-save into Images, Videos, Audio, Documents, Archives, Apps, Code, or Others</p>
+            </div>
+            <div class="dropzone-buttons">
+              <select id="uploadTargetSelect" class="select-input" title="Upload destination">
+                <option value="auto">Auto (Smart Folder)</option>
+                <option value="personal">🔒 My Personal Directory</option>
+                <option value="received">Laptop: Received</option>
+                <option value="shared">Laptop: Shared</option>
+              </select>
+              <button id="btnPickFiles" class="btn btn-primary" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+                </svg>
+                Upload Files
+              </button>
+              <button id="btnPickFolder" class="btn btn-secondary" type="button">
+                Upload Folder
+              </button>
+              <button id="btnNewFolder" class="btn btn-ghost" type="button">
+                + New Folder
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Upload Queue -->
+        <div id="uploadQueueCard" class="queue-card hidden">
+          <div class="queue-header">
+            <div class="queue-title-group">
+              <strong id="queueSummary">Uploading...</strong>
+              <span id="liveSpeedBadge" class="speed-badge hidden">⚡ 0 MB/s</span>
+            </div>
+            <div class="queue-header-right">
+              <select id="turboSelect" class="select-input select-xs" title="Parallel upload streams">
+                <option value="2">2x Normal</option>
+                <option value="4" selected>4x Turbo</option>
+                <option value="6">6x Max</option>
+              </select>
+              <button id="btnClearFinished" class="btn btn-xs btn-ghost">Clear Done</button>
+            </div>
+          </div>
+          <div id="uploadQueueList" class="queue-list"></div>
+        </div>
+
+        <!-- All-Storage Filter Bar (Admin & Approved LAN Devices) -->
+        <div id="allStorageFiltersBar" class="all-storage-filters hidden">
+          <div class="all-storage-filter-group">
+            <label for="allStorageOwnerFilter">Owner ID</label>
+            <select id="allStorageOwnerFilter" class="select-input" aria-label="Filter by Owner ID">
+              <option value="all">All Users</option>
+              <option value="ADMIN">ADMIN (Laptop Host)</option>
+            </select>
+          </div>
+          <div class="all-storage-filter-group">
+            <label for="allStorageSectionFilter">Section</label>
+            <select id="allStorageSectionFilter" class="select-input" aria-label="Filter by Section">
+              <option value="all">All Sections</option>
+              <option value="Received">Received</option>
+              <option value="Shared">Shared</option>
+              <option value="Personal">Personal</option>
+            </select>
+          </div>
+          <span id="allStorageFilterSummary" class="muted small-text all-storage-summary">Showing all saved files across every ID</span>
+        </div>
+
+        <!-- File Explorer Toolbar -->
+        <div id="explorerToolbar" class="explorer-toolbar">
+          <div id="breadcrumbs" class="breadcrumbs"></div>
+          <div class="toolbar-controls">
+            <div class="search-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="searchInput" type="search" placeholder="Search files..." />
+            </div>
+            <select id="sortSelect" class="select-input" aria-label="Sort files">
+              <option value="newest">Newest first</option>
+              <option value="name">Name (A-Z)</option>
+              <option value="size">Largest first</option>
+            </select>
+            <button id="btnSelectMode" class="btn btn-sm btn-secondary" type="button">Select</button>
+            <button id="btnViewToggle" class="btn btn-sm btn-secondary" type="button" title="Toggle Grid / List view">
+              <svg id="viewToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+                <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Category Folder Chips (with live per-category counts) -->
+        <div id="categoryChips" class="category-chips">
+          <button class="chip active" data-cat="all">All</button>
+          <button class="chip" data-cat="Images">Images</button>
+          <button class="chip" data-cat="Videos">Videos</button>
+          <button class="chip" data-cat="Audio">Audio</button>
+          <button class="chip" data-cat="Documents">Documents</button>
+          <button class="chip" data-cat="Archives">Archives</button>
+          <button class="chip" data-cat="Apps">Apps / APK</button>
+          <button class="chip" data-cat="Code">Code</button>
+          <button class="chip" data-cat="Others">Others</button>
+        </div>
+
+        <!-- Bulk Selection Bar -->
+        <div id="selectionBar" class="selection-bar hidden">
+          <span id="selectionCount">0 selected</span>
+          <div class="selection-actions">
+            <button id="btnSelectAll" class="btn btn-xs btn-secondary">Select All</button>
+            <button id="btnDownloadZip" class="btn btn-xs btn-primary">Download ZIP</button>
+            <button id="btnDeleteSelected" class="btn btn-xs btn-danger">Delete</button>
+            <button id="btnCancelSelect" class="btn btn-xs btn-ghost">Cancel</button>
+          </div>
+        </div>
+
+        <!-- File List / Grid Container -->
+        <div id="fileContainer" class="file-grid"></div>
+
+        <!-- Empty State -->
+        <div id="emptyState" class="empty-state hidden">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            </svg>
+          </div>
+          <h3>No files here yet</h3>
+          <p>Upload from your phone or drag &amp; drop files from your laptop — they appear here immediately.</p>
+        </div>
+      </section>
+
+      <!-- TAB: PRIVATE 1-TO-1 MESSAGES -->
+      <section id="tabMessages" class="tab-panel hidden">
+        <div id="chatLayout" class="chat-layout">
+          <aside id="chatThreadsPane" class="chat-threads-pane">
+            <div class="chat-threads-head">
+              <h3>💬 Messages</h3>
+              <button id="btnChatOpenContacts" class="btn btn-xs btn-secondary" type="button">+ Contacts</button>
+            </div>
+            <div class="chat-thread-search-wrap">
+              <input id="chatThreadSearch" type="search" placeholder="Filter conversations..." />
+            </div>
+            <div id="chatThreadsList" class="chat-threads-list"></div>
+          </aside>
+
+          <div id="chatConvPane" class="chat-conv-pane">
+            <div id="chatEmptyState" class="chat-empty-state">
+              <div class="empty-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                </svg>
+              </div>
+              <h3>Select a conversation</h3>
+              <p id="chatEmptyText" class="muted">Chat privately with the Laptop Admin or any accepted contact on this network.</p>
+              <button id="btnChatStartFromEmpty" class="btn btn-sm btn-primary" type="button">Open Contacts</button>
+            </div>
+
+            <div id="chatActiveBox" class="chat-active-box hidden">
+              <div class="chat-conv-head">
+                <button id="btnChatBack" class="btn btn-xs btn-secondary chat-back-btn" type="button" aria-label="Back to threads">← Back</button>
+                <button id="chatPeerHeader" class="chat-peer-header-btn" type="button" title="View profile">
+                  <span id="chatPeerAvatar" class="avatar-circle avatar-sm">?</span>
+                  <div class="chat-peer-meta">
+                    <div class="chat-peer-name-row">
+                      <strong id="chatPeerName">—</strong>
+                      <span id="chatPeerIdBadge" class="peer-id-code">—</span>
+                    </div>
+                    <span id="chatPeerStatus" class="muted small-text">—</span>
+                  </div>
+                </button>
+              </div>
+
+              <div id="chatMessagesList" class="chat-messages"></div>
+
+              <div id="chatNotContactBar" class="chat-not-contact-bar hidden">
+                <span>Add this user as a contact to send new messages.</span>
+                <button id="btnChatRequestContact" class="btn btn-xs btn-primary" type="button">Send Contact Request</button>
+              </div>
+
+              <form id="chatComposerForm" class="chat-composer">
+                <textarea id="chatMessageInput" rows="1" maxlength="4000" placeholder="Type a message..."></textarea>
+                <button id="btnChatSend" class="btn btn-primary btn-sm" type="submit">Send</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: QUICK CLIPBOARD / TEXT -->
+      <section id="tabClipboard" class="tab-panel hidden">
+        <div class="clipboard-composer">
+          <textarea id="noteInput" rows="3" placeholder="Paste a link, OTP, message, or code snippet to send instantly between phone and laptop..."></textarea>
+          <div class="composer-footer">
+            <span class="muted">Syncs live to all connected devices</span>
+            <button id="btnSendNote" class="btn btn-primary" type="button">Send Text</button>
+          </div>
+        </div>
+        <div id="notesList" class="notes-list"></div>
+        <div id="notesEmpty" class="empty-state hidden">
+          <h3>No shared text yet</h3>
+          <p>Share URLs, passwords, or quick notes between your phone and laptop in one tap.</p>
+        </div>
+      </section>
+
+      <!-- TAB 3: ADMIN SERVER MONITOR (Laptop Host Only) -->
+      <section id="tabAdminMonitor" class="tab-panel hidden">
+        <div class="monitor-header-card">
+          <div>
+            <div class="monitor-eyebrow">
+              <span class="pill-badge">LAPTOP ADMIN ONLY</span>
+              <span class="muted small-text">Real-Time Server-Side Telemetry</span>
+            </div>
+            <h2 class="monitor-title">📡 Server Monitor &amp; Storage Control</h2>
+            <div id="adminMonitorStats" class="stats-row" style="margin-top:8px;"></div>
+          </div>
+          <button id="btnRefreshAdminMonitor" class="btn btn-sm btn-secondary" type="button">↻ Refresh Now</button>
+        </div>
+
+        <!-- Section 1: All-Storage Permission Requests & Granted Devices -->
+        <div class="monitor-card">
+          <div class="monitor-card-head">
+            <h3>🔑 All-Storage Permission Requests &amp; Granted Devices</h3>
+            <span class="muted small-text">Control which LAN devices can browse full server storage</span>
+          </div>
+          <div class="monitor-two-col">
+            <div class="monitor-subpanel">
+              <div class="monitor-subhead">Pending Requests</div>
+              <div id="adminStoragePendingList" class="monitor-list"></div>
+            </div>
+            <div class="monitor-subpanel">
+              <div class="monitor-subhead">Granted LAN Devices</div>
+              <div id="adminStorageGrantedList" class="monitor-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 2: Live User-to-User Interactions -->
+        <div class="monitor-card">
+          <div class="monitor-card-head">
+            <h3>🔄 Live User-to-User Interactions</h3>
+            <span class="muted small-text">Who is interacting with whom right now</span>
+          </div>
+          <div class="monitor-three-col">
+            <div class="monitor-subpanel">
+              <div class="monitor-subhead">Active Peer Sessions</div>
+              <div id="adminActiveSessionsList" class="monitor-list"></div>
+            </div>
+            <div class="monitor-subpanel">
+              <div class="monitor-subhead">Pending Peer Requests</div>
+              <div id="adminPendingPeerReqsList" class="monitor-list"></div>
+            </div>
+            <div class="monitor-subpanel">
+              <div class="monitor-subhead">Unlocked Vault Links</div>
+              <div id="adminVaultLinksList" class="monitor-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 3: All Registered Users & Per-User Files Inspector -->
+        <div class="monitor-card">
+          <div class="monitor-card-head">
+            <h3>👥 All Registered Users &amp; Per-User Files Inspector</h3>
+            <span id="adminUsersCount" class="pill-badge">0 users</span>
+          </div>
+          <div id="adminUsersGrid" class="admin-users-grid"></div>
+        </div>
+
+        <!-- Section 4: Full File Exchange Logs (with ID References) -->
+        <div class="monitor-card">
+          <div class="monitor-card-head">
+            <div>
+              <h3>📜 Full File Exchange Logs</h3>
+              <span class="muted small-text">Every transfer with sender → receiver ID references</span>
+            </div>
+            <div class="monitor-log-controls">
+              <select id="adminExchangeDeviceFilter" class="select-input" aria-label="Filter exchanges by Device ID">
+                <option value="all">All Device IDs</option>
+                <option value="ADMIN">ADMIN</option>
+              </select>
+              <div class="search-wrap" style="min-width:170px;">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                </svg>
+                <input id="adminExchangeSearch" type="search" placeholder="Search logs..." />
+              </div>
+              <span id="adminExchangeCount" class="pill-badge">0 logs</span>
+            </div>
+          </div>
+          <div id="adminExchangesList" class="exchange-log-list"></div>
+        </div>
+      </section>
+    </main>
+    </div>
+  </div>
+
+  <!-- QR Connect Modal -->
+  <div id="qrModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="qrModal"></div>
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3>Connect Your Mobile</h3>
+        <button class="icon-btn" data-close="qrModal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body center-text">
+        <div class="qr-large-wrap">
+          <img id="qrLargeImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="QR Code" />
+        </div>
+        <p class="modal-url-big"><code id="qrModalUrl">http://...</code></p>
+        <p class="muted small-text">
+          1. Connect phone &amp; laptop to the same Wi-Fi (or phone Hotspot).<br />
+          2. Scan this QR code OR type the IP above in your mobile browser.
+        </p>
+        <div class="modal-actions-center">
+          <button id="btnCopyModalUrl" class="btn btn-primary">Copy Address</button>
+        </div>
+        <div id="connectedDevicesList" class="devices-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Combined Profile & Settings Modal (replaces legacy #pinModal) -->
+  <div id="profileModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="profileModal"></div>
+    <div class="modal-box modal-md">
+      <div class="modal-header">
+        <h3>Profile &amp; Settings</h3>
+        <button class="icon-btn" data-close="profileModal" aria-label="Close">&times;</button>
+      </div>
+      <div class="profile-tabs" role="tablist">
+        <button type="button" class="profile-tab active" data-profile-tab="profile">Profile</button>
+        <button type="button" class="profile-tab" data-profile-tab="settings">Settings</button>
+        <button type="button" id="profTabBtnSecurity" class="profile-tab hidden" data-profile-tab="security">Security</button>
+        <button type="button" class="profile-tab" data-profile-tab="contacts">
+          Contacts
+          <span id="contactsPendingBadge" class="tab-badge danger-badge hidden">0</span>
+        </button>
+      </div>
+      <div class="modal-body security-body">
+        <!-- Panel 1: Profile -->
+        <div id="profPanelProfile" class="profile-panel">
+          <div class="sec-card">
+            <div class="profile-header-row">
+              <div id="profAvatarPreview" class="avatar-circle avatar-lg">?</div>
+              <div class="profile-header-meta">
+                <div class="profile-id-line">
+                  <span id="profDeviceId" class="peer-id-code">—</span>
+                  <button type="button" id="btnProfCopyId" class="btn btn-xs btn-secondary">Copy ID</button>
+                </div>
+                <div class="profile-avatar-actions">
+                  <input id="profAvatarInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden />
+                  <button type="button" id="btnProfUploadAvatar" class="btn btn-xs btn-primary">Upload Photo</button>
+                  <button type="button" id="btnProfRemoveAvatar" class="btn btn-xs btn-ghost">Remove</button>
+                </div>
+              </div>
+            </div>
+            <form id="profileEditForm" class="auth-form" style="margin-top:14px;">
+              <div class="field-group">
+                <label for="profName">Display Name</label>
+                <input id="profName" type="text" maxlength="40" placeholder="Your device name" required />
+              </div>
+              <div class="field-group">
+                <label for="profDeviceModel">Device Model <span class="muted">(optional)</span></label>
+                <input id="profDeviceModel" type="text" maxlength="60" placeholder="e.g. Pixel 8, Galaxy S24, ThinkPad" />
+              </div>
+              <div class="field-group">
+                <label for="profBio">Bio / Note <span class="muted">(optional)</span></label>
+                <textarea id="profBio" rows="2" maxlength="280" placeholder="Short note visible to connected devices..."></textarea>
+              </div>
+              <button id="btnProfSave" type="submit" class="btn btn-primary btn-sm">Save Profile</button>
+            </form>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-section-title">Change Password</div>
+            <form id="passwordChangeForm" class="auth-form">
+              <div id="profCurrentPwGroup" class="field-group">
+                <label for="profCurrentPw">Current Password</label>
+                <input id="profCurrentPw" type="password" maxlength="64" placeholder="Enter current password" autocomplete="current-password" />
+              </div>
+              <div class="field-group">
+                <label for="profNewPw">New Password</label>
+                <input id="profNewPw" type="password" minlength="4" maxlength="64" placeholder="Min 4 characters" autocomplete="new-password" required />
+              </div>
+              <div class="field-group">
+                <label for="profConfirmPw">Confirm New Password</label>
+                <input id="profConfirmPw" type="password" minlength="4" maxlength="64" placeholder="Re-enter new password" autocomplete="new-password" required />
+              </div>
+              <p id="profPwError" class="error-text hidden" style="margin:0;"></p>
+              <button id="btnProfUpdatePw" type="submit" class="btn btn-secondary btn-sm">Update Password</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Panel 2: Settings -->
+        <div id="profPanelSettings" class="profile-panel hidden">
+          <div class="sec-card settings-card">
+            <div class="sec-section-title">Synced Preferences</div>
+            <p class="muted small-text" style="margin-top:0;">Stored on the server for your Device ID so they follow you across browsers.</p>
+            <form id="settingsForm" class="auth-form">
+              <div class="field-group">
+                <label for="setViewMode">Default File View</label>
+                <select id="setViewMode" class="select-input">
+                  <option value="grid">Grid View</option>
+                  <option value="list">List View</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="setParallelStreams">Turbo Upload Parallel Streams</label>
+                <select id="setParallelStreams" class="select-input">
+                  <option value="2">2x Normal</option>
+                  <option value="4">4x Turbo</option>
+                  <option value="6">6x Max</option>
+                </select>
+              </div>
+              <label class="toggle-row">
+                <div>
+                  <strong>Auto-Accept Contact Requests</strong>
+                  <div class="muted small-text">Allow other registered devices to add you as a contact instantly</div>
+                </div>
+                <input type="checkbox" id="setAutoAcceptContacts" />
+              </label>
+              <label class="toggle-row">
+                <div>
+                  <strong>Message Sounds</strong>
+                  <div class="muted small-text">Play a soft chime when a new private message arrives</div>
+                </div>
+                <input type="checkbox" id="setMessageSounds" />
+              </label>
+              <button id="btnSaveSettings" type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Panel 3: Security (Laptop Host Only — moved verbatim from legacy #pinModal) -->
+        <div id="profPanelSecurity" class="profile-panel hidden">
+          <div class="sec-card">
+            <div class="sec-card-top">
+              <div>
+                <div class="muted small-text">Active LAN Access PIN</div>
+                <div id="secPinDisplay" class="sec-pin-big">------</div>
+              </div>
+              <div class="sec-pin-btns">
+                <button type="button" id="btnRegenPin" class="btn btn-sm btn-secondary">New PIN</button>
+                <button type="button" id="btnRotateQr" class="btn btn-sm btn-secondary">Reset QR</button>
+                <button type="button" id="btnRevokeAll" class="btn btn-sm btn-danger">Kick All</button>
+              </div>
+            </div>
+            <form id="pinConfigForm" class="inline-pin-form">
+              <input id="pinConfigInput" type="text" inputmode="numeric" pattern="[0-9]{4,8}" maxlength="8" placeholder="Custom 4-8 digit PIN" />
+              <button type="submit" class="btn btn-sm btn-primary">Set PIN</button>
+            </form>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-section-title">LAN Protection Rules</div>
+            <label class="toggle-row">
+              <div>
+                <strong>Require PIN on LAN</strong>
+                <div class="muted small-text">Blocks unauthorized devices on your Wi-Fi (5 wrong tries = 5-min lockout)</div>
+              </div>
+              <input type="checkbox" id="chkPinEnabled" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <strong>Manual Device Approval</strong>
+                <div class="muted small-text">New phones wait until you click Approve on this laptop</div>
+              </div>
+              <input type="checkbox" id="chkRequireApproval" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <strong>Protect Files from Mobile Delete / Rename</strong>
+                <div class="muted small-text">Prevents phones from deleting or renaming your laptop files</div>
+              </div>
+              <input type="checkbox" id="chkProtectDelete" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <strong>Read-Only LAN Mode</strong>
+                <div class="muted small-text">Mobile devices can only view &amp; download (uploads blocked)</div>
+              </div>
+              <input type="checkbox" id="chkReadOnlyLan" />
+            </label>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-section-title">LAN Devices &amp; Blocklist</div>
+            <div id="secDevicesList" class="sec-list"></div>
+          </div>
+
+          <div class="sec-card">
+            <div class="sec-section-title">Recent Security Activity</div>
+            <div id="secAuditList" class="audit-list"></div>
+          </div>
+        </div>
+
+        <!-- Panel 4: Contacts -->
+        <div id="profPanelContacts" class="profile-panel hidden">
+          <div class="sec-card">
+            <div class="sec-section-title">Incoming Contact Requests</div>
+            <div id="contactsIncomingList" class="sec-list"></div>
+          </div>
+          <div class="sec-card">
+            <div class="sec-section-title">My Contacts</div>
+            <div id="contactsList" class="sec-list"></div>
+          </div>
+          <div class="sec-card">
+            <div class="sec-section-title">Pending Outgoing Requests</div>
+            <div id="contactsOutgoingList" class="sec-list"></div>
+          </div>
+          <div class="sec-card">
+            <div class="sec-section-title">Add Contact</div>
+            <div class="search-wrap" style="max-width:none;margin-bottom:10px;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+              </svg>
+              <input id="contactSearchInput" type="search" placeholder="Search registered devices by name or ID..." />
+            </div>
+            <div id="contactsAddList" class="sec-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Read-Only Public User Profile Modal -->
+  <div id="userProfileModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="userProfileModal"></div>
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3>User Profile</h3>
+        <button class="icon-btn" data-close="userProfileModal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body center-text">
+        <div id="pubProfAvatar" class="avatar-circle avatar-lg" style="margin:0 auto 12px;">?</div>
+        <h3 id="pubProfName" style="margin:0 0 4px;">—</h3>
+        <div class="pub-prof-id-row">
+          <span id="pubProfId" class="peer-id-code">—</span>
+          <span id="pubProfOnline" class="peer-status-badge">—</span>
+        </div>
+        <p id="pubProfModel" class="muted small-text" style="margin:8px 0 4px;"></p>
+        <p id="pubProfBio" class="pub-prof-bio"></p>
+        <div class="modal-actions-center" style="margin-top:16px;flex-wrap:wrap;">
+          <button id="btnPubProfMessage" type="button" class="btn btn-primary btn-sm">💬 Message</button>
+          <button id="btnPubProfContact" type="button" class="btn btn-secondary btn-sm">+ Add Contact</button>
+          <button id="btnPubProfCopyId" type="button" class="btn btn-secondary btn-sm">Copy ID</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- File Preview Lightbox Modal -->
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="previewModal"></div>
+    <div class="modal-box modal-lg">
+      <div class="modal-header">
+        <div class="preview-title-wrap">
+          <h3 id="previewTitle">Preview</h3>
+          <span id="previewMeta" class="muted small-text"></span>
+        </div>
+        <div class="modal-header-actions">
+          <a id="previewDownloadBtn" class="btn btn-sm btn-primary" download>Download</a>
+          <button class="icon-btn" data-close="previewModal" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div id="previewBody" class="modal-body preview-body"></div>
+    </div>
+  </div>
+
+  <!-- Unlock Any Device Vault by Password Modal -->
+  <div id="unlockVaultModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="unlockVaultModal"></div>
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3>🔑 Unlock Device Vault</h3>
+        <button class="icon-btn" data-close="unlockVaultModal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small-text" style="margin-top:0;">
+          Enter another device's password (Device ID is optional) to browse &amp; send files to its Shared Vault while staying signed in as your own ID.
+        </p>
+        <form id="unlockVaultForm" class="auth-form">
+          <div class="field-group">
+            <label for="vaultUnlockId">Device ID <span class="muted">(optional)</span></label>
+            <input id="vaultUnlockId" type="text" maxlength="20" placeholder="e.g. LD-4829 (leave blank for password-only)" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label for="vaultUnlockPassword">Vault Password</label>
+            <div class="pw-field-wrap">
+              <input id="vaultUnlockPassword" type="password" maxlength="64" placeholder="Enter device password" autocomplete="off" required />
+              <button type="button" class="pw-toggle-btn" data-toggle-pw="vaultUnlockPassword" aria-label="Show password" title="Show/hide password">👁</button>
+            </div>
+          </div>
+          <p id="vaultUnlockError" class="error-text hidden" style="margin:0;"></p>
+          <button id="btnUnlockVaultSubmit" type="submit" class="btn btn-primary btn-block">Unlock Shared Vault</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+[package]
+name = "localdrop"
+version = "1.0.0"
+edition = "2021"
+description = "High-speed local IP file sharing platform (Laptop <-> Mobile) written in Rust"
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+chrono = "0.4"
+crc32fast = "1"
+futures-util = "0.3"
+if-addrs = "0.13"
+mime_guess = "2"
+percent-encoding = "2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

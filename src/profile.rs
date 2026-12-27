@@ -1,0 +1,485 @@
+// ---------- Profile & Settings endpoints ----------
+// Own profile (name / bio / model / password / settings / avatar) plus public
+// profiles of other registered devices. Password data never leaves the server.
+use crate::devices::{SettingsPatch, ADMIN_ID};
+use crate::{broadcast, enforce_access, json_err, AppState};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, Path as AxumPath, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::json;
+use std::net::SocketAddr;
+
+pub const AVATAR_MAX_BYTES: usize = 512 * 1024;
+const AVATAR_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/profile",
+            get(api_profile_get).post(api_profile_update),
+        )
+        .route("/api/profile/password", post(api_profile_password))
+        .route("/api/profile/settings", post(api_profile_settings))
+        .route(
+            "/api/profile/avatar",
+            post(api_profile_avatar_upload).delete(api_profile_avatar_delete),
+        )
+        .route("/api/profile/{id}", get(api_profile_public))
+        .route("/api/profile/{id}/avatar", get(api_profile_avatar_serve))
+}
+
+fn avatar_dir(state: &AppState, device_id: &str) -> std::path::PathBuf {
+    state.profile_dir.join(device_id.trim().to_uppercase())
+}
+
+fn remove_avatar_files(state: &AppState, device_id: &str) {
+    let dir = avatar_dir(state, device_id);
+    for ext in AVATAR_EXTS {
+        let _ = std::fs::remove_file(dir.join(format!("avatar.{}", ext)));
+    }
+}
+
+fn detect_image(buf: &[u8]) -> Option<(&'static str, &'static str)> {
+    if buf.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some(("png", "image/png"))
+    } else if buf.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("jpg", "image/jpeg"))
+    } else if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
+        Some(("gif", "image/gif"))
+    } else if buf.len() > 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        Some(("webp", "image/webp"))
+    } else {
+        None
+    }
+}
+
+async fn api_profile_get(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let dev = match state.device_mgr.read().unwrap().get_device(&caller.id) {
+        Some(d) => d,
+        None => return json_err(StatusCode::NOT_FOUND, "Device not found"),
+    };
+    Json(json!({
+        "id": dev.id,
+        "name": dev.name,
+        "role": dev.role,
+        "bio": dev.bio,
+        "deviceModel": dev.device_model,
+        "hasAvatar": !dev.avatar_ext.is_empty(),
+        "avatarUrl": format!("/api/profile/{}/avatar", dev.id),
+        "createdAt": dev.created_at,
+        "updatedAt": dev.updated_at,
+        "settings": dev.settings,
+        "isLocal": caller.is_local,
+        "online": true,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ProfileUpdateReq {
+    name: Option<String>,
+    bio: Option<String>,
+    #[serde(rename = "deviceModel")]
+    device_model: Option<String>,
+}
+
+async fn api_profile_update(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<ProfileUpdateReq>,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let dev = match state.device_mgr.write().unwrap().update_profile(
+        &caller.id,
+        body.name.as_deref(),
+        body.bio.as_deref(),
+        body.device_model.as_deref(),
+    ) {
+        Ok(d) => d,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+    };
+
+    // Keep online device list display names in sync when a user renames their profile.
+    if body.name.is_some() {
+        {
+            let mut map = state.devices.write().unwrap();
+            for d in map.values_mut() {
+                if d.id == dev.id {
+                    d.name = dev.name.clone();
+                }
+            }
+        }
+        let stats = crate::get_device_stats(&state);
+        broadcast(&state, "devices", stats);
+    }
+
+    state.security.write().unwrap().log(
+        "info",
+        &caller.ip,
+        "profile_update",
+        &format!("{} updated their profile", caller.id),
+    );
+    broadcast(&state, "profile", json!({ "action": "update", "id": dev.id }));
+
+    Json(json!({
+        "ok": true,
+        "id": dev.id,
+        "name": dev.name,
+        "bio": dev.bio,
+        "deviceModel": dev.device_model,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PasswordChangeReq {
+    #[serde(rename = "currentPassword")]
+    current_password: Option<String>,
+    #[serde(rename = "newPassword")]
+    new_password: Option<String>,
+}
+
+async fn api_profile_password(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordChangeReq>,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(next) = body.new_password.as_deref().filter(|s| !s.is_empty()) else {
+        return json_err(StatusCode::BAD_REQUEST, "New password is required");
+    };
+
+    // Remote callers must prove the current password (with the shared lockout);
+    // the host laptop is trusted by loopback identity.
+    if !caller.is_local {
+        let mut sec = state.security.write().unwrap();
+        if let Some(secs) = sec.lockout_remaining_secs(&caller.ip) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!("Too many failed attempts. Try again in {} seconds.", secs),
+                    "lockoutSeconds": secs
+                })),
+            )
+                .into_response();
+        }
+        let current = body.current_password.as_deref().unwrap_or("");
+        let verify = state
+            .device_mgr
+            .read()
+            .unwrap()
+            .verify_login(Some(&caller.id), current);
+        if verify.is_err() {
+            let (attempts, locked_secs) = sec.record_failed_attempt(&caller.ip);
+            drop(sec);
+            broadcast(&state, "security", json!({ "audit": true }));
+            if let Some(secs) = locked_secs {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!("Too many failed attempts. Locked for {} seconds.", secs),
+                        "lockoutSeconds": secs
+                    })),
+                )
+                    .into_response();
+            }
+            let left = crate::security::MAX_FAILED_ATTEMPTS.saturating_sub(attempts);
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": format!("Current password is incorrect ({} attempts left)", left),
+                    "attemptsLeft": left
+                })),
+            )
+                .into_response();
+        }
+        sec.clear_failed_attempts(&caller.ip);
+    }
+
+    if let Err(e) = state
+        .device_mgr
+        .write()
+        .unwrap()
+        .set_password_direct(&caller.id, next)
+    {
+        return json_err(StatusCode::BAD_REQUEST, &e);
+    }
+
+    let revoked = state
+        .device_mgr
+        .write()
+        .unwrap()
+        .revoke_other_sessions(
+            &caller.id,
+            caller.token.as_deref().unwrap_or(""),
+        );
+
+    state.security.write().unwrap().log(
+        "info",
+        &caller.ip,
+        "password_change",
+        &format!(
+            "{} changed their password ({} other session(s) revoked)",
+            caller.id, revoked
+        ),
+    );
+    broadcast(&state, "security", json!({ "audit": true }));
+
+    Json(json!({ "ok": true, "revokedSessions": revoked })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SettingsReq {
+    #[serde(rename = "viewMode")]
+    view_mode: Option<String>,
+    #[serde(rename = "parallelStreams")]
+    parallel_streams: Option<u8>,
+    #[serde(rename = "autoAcceptContacts")]
+    auto_accept_contacts: Option<bool>,
+    #[serde(rename = "messageSounds")]
+    message_sounds: Option<bool>,
+}
+
+async fn api_profile_settings(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<SettingsReq>,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let patch = SettingsPatch {
+        view_mode: body.view_mode,
+        parallel_streams: body.parallel_streams,
+        auto_accept_contacts: body.auto_accept_contacts,
+        message_sounds: body.message_sounds,
+    };
+    let settings = match state
+        .device_mgr
+        .write()
+        .unwrap()
+        .update_settings(&caller.id, patch)
+    {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+    Json(json!({ "ok": true, "settings": settings })).into_response()
+}
+
+async fn api_profile_avatar_upload(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > AVATAR_MAX_BYTES {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Avatar must be 512 KB or smaller",
+            );
+        }
+    }
+
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                if buf.len() + chunk.len() > AVATAR_MAX_BYTES {
+                    return json_err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Avatar must be 512 KB or smaller",
+                    );
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, &e.to_string()),
+        }
+    }
+
+    let Some((ext, mime)) = detect_image(&buf) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Only PNG, JPEG, GIF or WebP images are supported",
+        );
+    };
+
+    let dir = avatar_dir(&state, &caller.id);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Cannot create avatar folder");
+    }
+    remove_avatar_files(&state, &caller.id);
+    let file_path = dir.join(format!("avatar.{}", ext));
+    if std::fs::write(&file_path, &buf).is_err() {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Cannot save avatar");
+    }
+    if state
+        .device_mgr
+        .write()
+        .unwrap()
+        .set_avatar_ext(&caller.id, ext)
+        .is_err()
+    {
+        return json_err(StatusCode::NOT_FOUND, "Device not found");
+    }
+
+    state.security.write().unwrap().log(
+        "info",
+        &caller.ip,
+        "avatar_update",
+        &format!("{} updated their profile photo", caller.id),
+    );
+    broadcast(&state, "profile", json!({ "action": "avatar", "id": caller.id }));
+
+    Json(json!({
+        "ok": true,
+        "avatarUrl": format!("/api/profile/{}/avatar", caller.id),
+        "mime": mime,
+    }))
+    .into_response()
+}
+
+async fn api_profile_avatar_delete(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    remove_avatar_files(&state, &caller.id);
+    let _ = state.device_mgr.write().unwrap().set_avatar_ext(&caller.id, "");
+    broadcast(&state, "profile", json!({ "action": "avatar", "id": caller.id }));
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_profile_public(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let target = id.trim().to_uppercase();
+    if target != ADMIN_ID
+        && state.device_mgr.read().unwrap().get_device(&target).is_none()
+    {
+        return json_err(StatusCode::NOT_FOUND, "Device not found");
+    }
+    let dev = state.device_mgr.read().unwrap().get_device(&target);
+    let online = target == ADMIN_ID
+        || target == caller.id
+        || state.devices.read().unwrap().values().any(|d| d.id == target);
+    let (name, role, bio, device_model, has_avatar, created_at) = match dev {
+        Some(d) => (
+            d.name,
+            d.role,
+            d.bio,
+            d.device_model,
+            !d.avatar_ext.is_empty(),
+            d.created_at,
+        ),
+        None if target == ADMIN_ID => {
+            let admin = state.device_mgr.read().unwrap().admin_device();
+            (
+                admin.name,
+                admin.role,
+                admin.bio,
+                admin.device_model,
+                !admin.avatar_ext.is_empty(),
+                admin.created_at,
+            )
+        }
+        None => return json_err(StatusCode::NOT_FOUND, "Device not found"),
+    };
+
+    Json(json!({
+        "id": target,
+        "name": name,
+        "role": role,
+        "bio": bio,
+        "deviceModel": device_model,
+        "hasAvatar": has_avatar,
+        "avatarUrl": format!("/api/profile/{}/avatar", target),
+        "createdAt": created_at,
+        "online": online,
+        "isSelf": target == caller.id,
+    }))
+    .into_response()
+}
+
+async fn api_profile_avatar_serve(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = enforce_access(&state, &addr, &headers) {
+        return resp;
+    }
+    let target = id.trim().to_uppercase();
+    let ext = match state.device_mgr.read().unwrap().get_device(&target) {
+        Some(d) if !d.avatar_ext.is_empty() => d.avatar_ext,
+        _ => return json_err(StatusCode::NOT_FOUND, "No avatar set"),
+    };
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return json_err(StatusCode::NOT_FOUND, "No avatar set"),
+    };
+    let path = avatar_dir(&state, &target).join(format!("avatar.{}", ext));
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::CACHE_CONTROL, "private, max-age=60".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => json_err(StatusCode::NOT_FOUND, "Avatar file missing"),
+    }
+}

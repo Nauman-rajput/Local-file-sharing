@@ -1,0 +1,23 @@
+# Rust build artifacts & compiled binaries
+/target/
+*.exe
+*.pdb
+
+# Runtime state (password hashes, sessions, chats, contacts, exchange logs, notes)
+.localdrop_*.json
+.localdrop_*.json.bak
+.localdrop_*.jsonl
+*.tmp
+
+# Runtime user storage & uploads
+/Received/
+/Shared/
+/Personal/
+/Devices/
+/Profile/
+/shared_files/
+
+# Local IDE/tool & Windows OS metadata
+/.zcode/
+desktop.ini
+Thumbs.db
