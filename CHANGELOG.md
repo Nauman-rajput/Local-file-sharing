@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to **LocalDrop Rust** are documented in this file.
+
+## [1.0.0] - 2026-12-27
+
+Initial production release of **LocalDrop Rust** — a zero-cloud, hardened, high-speed local IP file sharing, multi-device vault, and private chat platform built with Rust (`Axum 0.8 + Tokio`).
+
+### Added
+- **Turbo Transfer Engine:**
+  - Lock-free 4x–6x parallel chunked disk I/O (`seek_write` / `write_at`) with 1 MB batched positional writes.
+  - 4 MB buffered direct streaming uploads for small and medium files.
+  - Async HTTP Range (`206 Partial Content`) media seeking and streaming `STORE` ZIP archives (`crc32fast`).
+- **Multi-Device Identities & Peer Consent:**
+  - Persistent `LD-XXXX` device IDs with per-device vaults (`Devices/`, `Received/`, `Shared/`, `Personal/`).
+  - Explicit per-session recipient approval before direct peer-to-peer file transfers.
+  - Host-only `ADMIN` separation on direct localhost (`127.0.0.1` / `::1`) with proxy-header blocking and remote `ADMIN` login rejection (`403`).
+- **Admin Server Monitor & User Governance:**
+  - Live monitoring of registered users, active peer sessions, pending requests, vault links, All-Storage grants, and exchange logs with ID references.
+  - Strict existing-user filtering across backend & UI (orphan folders, deleted IDs, and ghost devices never appear).
+  - Host-only `POST /api/admin/delete-user` endpoint and Server Monitor **Delete** button for cleanly purging non-admin users.
+- **Profile, Settings, Contacts & Private Chat:**
+  - Server-synced display name, bio, device model, avatar upload (`≤ 512 KB`, magic-byte verified), password change (revokes other sessions), and synced preferences.
+  - Request/accept Contacts (with optional auto-accept) and 1-to-1 private DMs persisted in JSONL (rate-limited `10/10s`, 300 messages/thread).
+- **UI Refresh, Custom Branding, Sound & Polish:**
+  - Additive dark navy + cyan-teal/electric-indigo visual refresh (`public/redesign.css`).
+  - Custom droplet-shield **LocalDrop** logo (`public/logo.png`, `public/logo.svg` favicon, embedded in binary and `README.md`).
+  - Collapsible side panel navigation, Home quick-access dashboard, and top-header Notification Bell Center with inline approval actions.
+  - Web Audio API **Notification Sound Engine** with 4 distinct chimes (`file_received`, `send_ok`, `approval`, `message`), 1-click mute toggle in the bell dropdown, and **Test Sound** preview in Settings.
+  - First-load boot splash animation (`#splashOverlay`, `?splash=1`) and branded `404` / offline error pages (`public/error.html`, `#errorOverlay`, `?error=1`).
+- **Repository Governance & Documentation:**
+  - `LICENSE` (MIT), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/` issue/PR templates, and comprehensive `README.md`.
+
+### Security Hardening (`BUG-01` – `BUG-10`)
+- **Local-Only Admin & Optional Token (`BUG-01`):** Rejects reverse-proxy forwarding headers on loopback and remote `ADMIN` login (`403`); optional `LOCALDROP_ADMIN_TOKEN` cookie gate.
+- **DNS-Rebinding Defense (`BUG-02`):** Strict `Host` header allowlist (`localhost`, IP literals, optional `LOCALDROP_ALLOWED_HOSTS`).
+- **Lockout Integrity (`BUG-03`):** Removed `clear_failed_attempts` resets from auth endpoints; counters expire naturally after `LOCKOUT_DURATION`.
+- **Admin Inbox Privacy (`BUG-04`):** Admin `Received/` read restricted to Admin or All-Storage grant holders; remote clients default to `my_received`.
+- **Stored XSS Hardening (`BUG-05`):** `/api/files/*` rewrites JavaScript MIME to `text/plain; charset=utf-8` and enforces `Content-Security-Policy: sandbox` on HTML/SVG/XML.
+- **Scoped SSE Broadcasts (`BUG-06`):** `files`, `peer_file`, and `exchange` events filtered per viewer; unrelated clients receive `{}`.
+- **Argon2id Passwords (`BUG-07`):** Versioned `a2$` Argon2id hashing computed in `spawn_blocking` outside locks, with automatic upgrade of legacy SHA-256 hashes on sign-in.
+- **Chunked Upload Integrity (`BUG-08`):** Tracks byte ranges `[start, end)`; rejects out-of-bounds chunks (`400`) and incomplete completions (`409`).
+- **ZIP32 Limits (`BUG-09`):** Rejects archives exceeding `4 GB` or `65,000` entries with `HTTP 413`.
+- **Crash-Safe Atomic Writes (`BUG-10`):** Unique temp file + `sync_all` + Windows `MoveFileExW` (`REPLACE_EXISTING | WRITE_THROUGH`) / Unix `rename` without deleting the target first.

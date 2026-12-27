@@ -6519,7 +6519,10 @@ mod security_tests {
             mtime: SystemTime::now(),
             size: 1024,
         };
-        assert_eq!(validate_zip32_limits(&[ok_entry.clone()]).unwrap(), 1024);
+        assert_eq!(
+            validate_zip32_limits(std::slice::from_ref(&ok_entry)).unwrap(),
+            1024
+        );
 
         let huge_entry = ZipEntry {
             size: zip_stream::MAX_ZIP32_BYTES + 1,

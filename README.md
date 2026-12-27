@@ -82,7 +82,9 @@ Unlike simple static HTTP file servers, LocalDrop Rust implements:
 ### Responsive UI & Live Notification Center
 - **Collapsible Side Panel Navigation:** Unified workspace covering `Home`, `Received`, `Shared`, `My Inbox`, `My Vault`, `Vaults`, `Personal`, `Library`, `Messages`, `Quick Text`, `Server Monitor`, `Profile`, and `Settings`.
 - **Dedicated Home Dashboard:** 4×2 Quick Access Grid, QR connect banner, peer mesh view, and live recent activity feed.
-- **Top-Header Notification Bell Center:** Categorized into `All`, `Approvals`, `Messages`, and `Transfers` with inline Approve / Accept / Grant actions and live unread badges.
+- **Top-Header Notification Bell Center & Sound Engine:** Categorized into `All`, `Approvals`, `Messages`, and `Transfers` with inline Approve / Accept / Grant actions, live unread badges, 4 synthesized Web Audio API chimes (zero external audio files), a 1-click **`🔊 On / 🔇 Off`** mute toggle, and a **Test Sound** preview in Settings.
+- **First-Load Splash Animation & Branded Error Pages:** Smooth boot animation on first tab load (`?splash=1` to replay), standalone CSP-clean `404` page (`public/error.html`), and full-screen offline/unreachable error overlay (`?error=1` to preview).
+- **Strict Existing-User Filtering & Delete User:** Admin views, live peer lists, contacts, messages, and storage stats strictly exclude non-existent/orphan users; Server Monitor provides a host-only **Delete** button (`POST /api/admin/delete-user`).
 - **Cross-Device Responsive Layout:** Verified clean (zero horizontal overflow) across Desktop (`1440×900`), Laptop (`1280×800`), Tablet (`768×1024`), and Mobile (`390×844`) viewports.
 
 ### Server-Synced Profile, Settings & 1-to-1 Private Chat
@@ -230,13 +232,23 @@ LocalDrop-Rust/
 │   ├── zip_stream.rs   # Streaming STORE ZIP archive builder using crc32fast
 │   └── net.rs          # LAN IPv4 interface ranking & Windows disk free space lookup
 ├── public/
-│   ├── index.html      # Responsive SPA shell, side panel, notification center, modals
-│   ├── styles.css      # Modern responsive theme (Desktop / Laptop / Tablet / Mobile)
-│   └── app.js          # Client logic, parallel uploader, live SSE sync, chat, notifications
+│   ├── index.html      # Responsive SPA shell, splash overlay, side panel, notification center, modals
+│   ├── error.html      # Standalone CSP-clean branded HTTP 404 error page
+│   ├── styles.css      # Core responsive layout and component styles
+│   ├── redesign.css    # Additive visual refresh, splash animations, and responsive refinements
+│   ├── app.js          # Client logic, parallel uploader, live SSE sync, sound engine, chat, notifications
+│   ├── logo.png        # 512×512 custom LocalDrop logo (embedded fallback)
+│   └── logo.svg        # Vector browser tab favicon
+├── .github/            # Issue and Pull Request templates
 ├── start.bat           # One-click build (if missing) & launch helper
 ├── allow-firewall.bat  # Hardened LocalSubnet-only Windows Firewall rule installer
 ├── Cargo.toml          # Dependencies & release optimization profile (opt-level=3, LTO, strip)
 ├── Cargo.lock          # Pinned dependency versions
+├── LICENSE             # MIT License
+├── SECURITY.md         # Vulnerability reporting policy & threat model
+├── CONTRIBUTING.md     # Contribution guide & security invariants
+├── CODE_OF_CONDUCT.md  # Contributor Covenant v2.1
+├── CHANGELOG.md        # Release history
 ├── .gitignore          # Strict exclusion of private runtime state, uploads & build outputs
 └── README.md           # Project documentation
 ```

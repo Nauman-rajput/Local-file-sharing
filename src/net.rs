@@ -64,7 +64,7 @@ pub fn get_lan_interfaces(port: u16) -> Vec<LanInterface> {
         }
     }
 
-    candidates.sort_by(|a, b| b.score.cmp(&a.score));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
     candidates
 }
 

@@ -386,7 +386,7 @@ impl DeviceManager {
                 return candidate;
             }
         }
-        format!("LD-{}", &generate_token(3).to_uppercase())
+        format!("LD-{}", generate_token(3).to_uppercase())
     }
 
     pub fn admin_device(&self) -> RegisteredDevice {
@@ -873,7 +873,7 @@ impl DeviceManager {
     pub fn list_all_storage_pending(&self) -> Vec<AllStorageRequest> {
         let mut list: Vec<AllStorageRequest> =
             self.all_storage_pending.values().cloned().collect();
-        list.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
         list
     }
 
@@ -891,7 +891,7 @@ impl DeviceManager {
 
     pub fn list_all_pending_requests(&self) -> Vec<PeerRequest> {
         let mut list: Vec<PeerRequest> = self.peer_requests.values().cloned().collect();
-        list.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
         list
     }
 
@@ -979,7 +979,7 @@ impl DeviceManager {
             .filter(|r| r.target_id == me)
             .cloned()
             .collect();
-        list.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
         list
     }
 
@@ -991,7 +991,7 @@ impl DeviceManager {
             .filter(|r| r.from_id == me)
             .cloned()
             .collect();
-        list.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
+        list.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
         list
     }
 

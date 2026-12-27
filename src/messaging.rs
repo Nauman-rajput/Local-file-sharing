@@ -678,7 +678,7 @@ async fn api_messages_summary(
 
     let store = state.messaging.read().unwrap();
     let mut peer_ids: HashSet<String> = store.thread_peers(&caller.id).into_iter().collect();
-    peer_ids.extend(store.contacts_of(&caller.id).into_iter());
+    peer_ids.extend(store.contacts_of(&caller.id));
     if caller.id != ADMIN_ID {
         peer_ids.insert(ADMIN_ID.to_string());
     }
