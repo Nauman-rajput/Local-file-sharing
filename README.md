@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="public/logo.png" alt="LocalDrop Rust Logo" width="112" height="112" />
+
 # LocalDrop Rust
 
 **Zero-Cloud, Hardened, High-Speed Local Network File Sharing, Multi-Device Vault & Private Chat Platform**

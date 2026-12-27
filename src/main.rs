@@ -53,6 +53,8 @@ const EMBED_INDEX: &str = include_str!("../public/index.html");
 const EMBED_STYLES: &str = include_str!("../public/styles.css");
 const EMBED_REDESIGN: &str = include_str!("../public/redesign.css");
 const EMBED_APP: &str = include_str!("../public/app.js");
+const EMBED_LOGO_SVG: &str = include_str!("../public/logo.svg");
+const EMBED_LOGO_PNG: &[u8] = include_bytes!("../public/logo.png");
 
 const CATEGORY_FOLDERS: &[&str] = &[
     "Images",
@@ -1941,6 +1943,18 @@ async fn serve_static(State(state): State<AppState>, path: Option<AxumPath<Strin
                 "application/javascript; charset=utf-8",
             )],
             EMBED_APP,
+        )
+            .into_response(),
+        "logo.svg" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+            EMBED_LOGO_SVG,
+        )
+            .into_response(),
+        "logo.png" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "image/png")],
+            EMBED_LOGO_PNG,
         )
             .into_response(),
         _ => (StatusCode::NOT_FOUND, "Not Found").into_response(),
