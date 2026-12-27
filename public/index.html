@@ -12,6 +12,51 @@
   <link rel="stylesheet" href="/redesign.css" />
 </head>
 <body>
+  <!-- First-Load Boot Splash Animation -->
+  <div id="splashOverlay" class="splash-overlay" role="status" aria-live="polite" aria-label="Loading LocalDrop Rust">
+    <div class="splash-inner">
+      <div class="splash-logo-wrap" aria-hidden="true">
+        <span class="splash-ring r1"></span>
+        <span class="splash-ring r2"></span>
+        <div class="splash-logo-tile">
+          <img src="/logo.png" alt="LocalDrop" />
+        </div>
+      </div>
+      <div class="splash-title">LocalDrop <span class="brand-rust">RUST</span></div>
+      <div class="splash-sub">Zero-Cloud Local Network Hub</div>
+      <div class="splash-bar" aria-hidden="true"><span class="splash-bar-fill"></span></div>
+      <div class="splash-skip">Click anywhere or press Esc to skip</div>
+    </div>
+  </div>
+
+  <!-- Branded Full-Screen Error Page (Offline / Server Error / Unreachable) -->
+  <div id="errorOverlay" class="error-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="errorTitle">
+    <div class="error-card">
+      <div class="splash-logo-wrap" aria-hidden="true">
+        <span class="splash-ring error-ring r1"></span>
+        <span class="splash-ring error-ring r2"></span>
+        <div class="splash-logo-tile">
+          <img src="/logo.png" alt="LocalDrop" />
+        </div>
+      </div>
+      <div id="errorCodeBadge" class="error-status-pill">OFFLINE · Connection Error</div>
+      <h2 id="errorTitle">Unable to Reach LocalDrop</h2>
+      <p id="errorMessage">Could not connect to the local server. Make sure LocalDrop Rust is running and both devices share the same Wi-Fi or LAN subnet.</p>
+      <div class="error-tips">
+        <strong>Quick Checks</strong>
+        <ul>
+          <li>Verify <code>localdrop.exe</code> or <code>start.bat</code> is running on the host laptop.</li>
+          <li>Confirm your phone/PC is connected to the same Wi-Fi, Ethernet, or hotspot.</li>
+          <li>Run <code>allow-firewall.bat</code> as Administrator if LAN access is blocked.</li>
+        </ul>
+      </div>
+      <div class="error-actions">
+        <button id="btnErrorRetry" type="button" class="btn btn-primary">Retry Connection</button>
+        <button id="btnErrorHome" type="button" class="btn btn-secondary">Go to Home</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Full-Window Drag Overlay -->
   <div id="dragOverlay" class="drag-overlay hidden" aria-hidden="true">
     <div class="drag-overlay-box">

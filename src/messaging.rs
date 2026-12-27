@@ -355,6 +355,25 @@ impl MessagingStore {
         changed
     }
 
+    pub fn purge_user(&mut self, device_id: &str) {
+        let id = device_id.trim().to_uppercase();
+        if id.is_empty() || id == ADMIN_ID {
+            return;
+        }
+        let prev_c = self.contacts.len();
+        let prev_r = self.requests.len();
+        self.contacts.retain(|(a, b)| a != &id && b != &id);
+        self.requests.retain(|(from, to), _| from != &id && to != &id);
+        if self.contacts.len() != prev_c || self.requests.len() != prev_r {
+            self.save_contacts();
+        }
+        let prev_m = self.messages.len();
+        self.messages.retain(|m| m.from_id != id && m.to_id != id);
+        if self.messages.len() != prev_m {
+            self.rewrite_messages();
+        }
+    }
+
     pub fn unread_counts(&self, me: &str) -> HashMap<String, usize> {
         let me = me.trim().to_uppercase();
         let mut out: HashMap<String, usize> = HashMap::new();
@@ -460,14 +479,21 @@ async fn api_contacts_get(
         let admin = peer_public_json(&state, ADMIN_ID);
         contacts_json.push(admin);
     }
+    let valid_ids: HashSet<String> = {
+        let dev_mgr = state.device_mgr.read().unwrap();
+        let mut set: HashSet<String> = dev_mgr.registered_device_ids().into_iter().collect();
+        set.insert(ADMIN_ID.to_string());
+        set
+    };
     for peer_id in contact_ids {
-        if peer_id != caller.id && peer_id != ADMIN_ID {
+        if peer_id != caller.id && peer_id != ADMIN_ID && valid_ids.contains(&peer_id) {
             contacts_json.push(peer_public_json(&state, &peer_id));
         }
     }
 
     let incoming_json: Vec<Value> = incoming_raw
         .iter()
+        .filter(|r| valid_ids.contains(&r.from_id))
         .map(|r| {
             let mut info = peer_public_json(&state, &r.from_id);
             if let Some(obj) = info.as_object_mut() {
@@ -480,6 +506,7 @@ async fn api_contacts_get(
         .collect();
     let outgoing_json: Vec<Value> = outgoing_raw
         .iter()
+        .filter(|(target_id, _)| valid_ids.contains(target_id))
         .map(|(target_id, requested_at)| {
             let target_name = state
                 .device_mgr
@@ -642,16 +669,25 @@ async fn api_messages_summary(
         Err(resp) => return resp,
     };
 
+    let valid_ids: HashSet<String> = {
+        let dev_mgr = state.device_mgr.read().unwrap();
+        let mut set: HashSet<String> = dev_mgr.registered_device_ids().into_iter().collect();
+        set.insert(ADMIN_ID.to_string());
+        set
+    };
+
     let store = state.messaging.read().unwrap();
     let mut peer_ids: HashSet<String> = store.thread_peers(&caller.id).into_iter().collect();
     peer_ids.extend(store.contacts_of(&caller.id).into_iter());
     if caller.id != ADMIN_ID {
         peer_ids.insert(ADMIN_ID.to_string());
     }
+    peer_ids.retain(|id| valid_ids.contains(id));
     let unread_map = store.unread_counts(&caller.id);
     drop(store);
 
     let mut threads: Vec<Value> = Vec::new();
+    let mut total_unread: usize = 0;
     for peer_id in peer_ids {
         if peer_id == caller.id {
             continue;
@@ -665,6 +701,7 @@ async fn api_messages_summary(
             (last_msg, allowed)
         };
         let unread = unread_map.get(&peer_id).copied().unwrap_or(0);
+        total_unread += unread;
         let mut thread = peer_public_json(&state, &peer_id);
         if let Some(obj) = thread.as_object_mut() {
             obj.insert(
@@ -695,7 +732,6 @@ async fn api_messages_summary(
         })
     });
 
-    let total_unread: usize = unread_map.values().sum();
     Json(json!({ "threads": threads, "totalUnread": total_unread })).into_response()
 }
 

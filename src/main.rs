@@ -50,6 +50,7 @@ use tokio_util::io::ReaderStream;
 use zip_stream::{spawn_zip_stream, validate_zip32_limits, ZipEntry};
 
 const EMBED_INDEX: &str = include_str!("../public/index.html");
+const EMBED_ERROR_HTML: &str = include_str!("../public/error.html");
 const EMBED_STYLES: &str = include_str!("../public/styles.css");
 const EMBED_REDESIGN: &str = include_str!("../public/redesign.css");
 const EMBED_APP: &str = include_str!("../public/app.js");
@@ -1751,6 +1752,13 @@ async fn get_cached_stats(state: &AppState) -> StorageSummary {
     let shr_dir = state.shared_dir.clone();
     let per_dir = state.personal_dir.clone();
     let dev_dir = state.devices_dir.clone();
+    let valid_dev_ids: HashSet<String> = state
+        .device_mgr
+        .read()
+        .unwrap()
+        .registered_device_ids()
+        .into_iter()
+        .collect();
     let summary = tokio::task::spawn_blocking(move || {
         let (rf, rs, rc) = walk_section_stats_sync(&rec_dir);
         let (sf, ss, sc) = walk_section_stats_sync(&shr_dir);
@@ -1760,6 +1768,10 @@ async fn get_cached_stats(state: &AppState) -> StorageSummary {
         if let Ok(entries) = std::fs::read_dir(&dev_dir) {
             for entry in entries.flatten() {
                 if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                    let id = entry.file_name().to_string_lossy().to_uppercase();
+                    if !valid_dev_ids.contains(&id) {
+                        continue;
+                    }
                     let root = entry.path();
                     for sub in ["Received", "Shared", "Personal"] {
                         let p = root.join(sub);
@@ -1814,9 +1826,13 @@ pub(crate) fn broadcast(state: &AppState, event: &str, payload: Value) {
 
 pub(crate) fn get_device_stats(state: &AppState) -> Value {
     let map = state.devices.read().unwrap();
+    let dev_mgr = state.device_mgr.read().unwrap();
     let mut seen = HashSet::new();
     let mut list = Vec::new();
     for d in map.values() {
+        if d.id != ADMIN_ID && !dev_mgr.exists(&d.id) {
+            continue;
+        }
         if seen.insert(d.id.clone()) {
             list.push(d.clone());
         }
@@ -1871,6 +1887,7 @@ struct IndexQuery {
 async fn serve_index(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<IndexQuery>,
 ) -> Response {
     if is_local_ip(&addr) {
@@ -1888,10 +1905,33 @@ async fn serve_index(
             }
         }
     }
-    serve_static(State(state), None).await
+    serve_static(State(state), headers, None).await
 }
 
-async fn serve_static(State(state): State<AppState>, path: Option<AxumPath<String>>) -> Response {
+fn wants_html_error_page(rel: &str, headers: &HeaderMap) -> bool {
+    if rel.starts_with("api/") {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    const ASSET_EXTS: &[&str] = &[
+        ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".json", ".map",
+        ".woff", ".woff2", ".ttf",
+    ];
+    if ASSET_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.contains("text/html") || a.contains("*/*"))
+        .unwrap_or(true)
+}
+
+async fn serve_static(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Option<AxumPath<String>>,
+) -> Response {
     let req_path = path.map(|p| p.0).unwrap_or_default();
     let rel = if req_path.is_empty() || req_path == "/" {
         "index.html"
@@ -1922,6 +1962,12 @@ async fn serve_static(State(state): State<AppState>, path: Option<AxumPath<Strin
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             EMBED_INDEX,
+        )
+            .into_response(),
+        "error.html" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            EMBED_ERROR_HTML,
         )
             .into_response(),
         "styles.css" => (
@@ -1957,7 +2003,25 @@ async fn serve_static(State(state): State<AppState>, path: Option<AxumPath<Strin
             EMBED_LOGO_PNG,
         )
             .into_response(),
-        _ => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+        _ => {
+            if wants_html_error_page(rel, &headers) {
+                let html = match fs::read_to_string(state.public_dir.join("error.html")).await {
+                    Ok(s) => s,
+                    Err(_) => EMBED_ERROR_HTML.to_string(),
+                };
+                (
+                    StatusCode::NOT_FOUND,
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                    ],
+                    html,
+                )
+                    .into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "Not Found").into_response()
+            }
+        }
     }
 }
 
@@ -2645,6 +2709,9 @@ async fn api_peers(
         let map = state.devices.read().unwrap();
         let dev_mgr = state.device_mgr.read().unwrap();
         for d in map.values() {
+            if d.id != ADMIN_ID && !dev_mgr.exists(&d.id) {
+                continue;
+            }
             if seen_ids.insert(d.id.clone()) {
                 let reg = dev_mgr.get_device(&d.id);
                 let (bio, device_model, has_avatar, disp_name) = match reg {
@@ -2989,9 +3056,20 @@ async fn api_admin_dashboard(
     };
 
     let mut name_map: HashMap<String, String> = HashMap::new();
+    let mut valid_ids: HashSet<String> = HashSet::new();
     for d in &registered {
         name_map.insert(d.id.clone(), d.name.clone());
+        valid_ids.insert(d.id.clone());
     }
+    valid_ids.insert(ADMIN_ID.to_string());
+    let all_storage_pending: Vec<_> = all_storage_pending
+        .into_iter()
+        .filter(|r| valid_ids.contains(&r.device_id))
+        .collect();
+    let all_storage_granted: Vec<String> = all_storage_granted
+        .into_iter()
+        .filter(|id| valid_ids.contains(id))
+        .collect();
     let granted_set: HashSet<String> = all_storage_granted.iter().cloned().collect();
 
     let online_map: HashMap<String, String> = {
@@ -2999,16 +3077,27 @@ async fn api_admin_dashboard(
         let mut out = HashMap::new();
         out.insert(ADMIN_ID.to_string(), "127.0.0.1".to_string());
         for d in map.values() {
-            out.insert(d.id.clone(), d.ip.clone());
+            if valid_ids.contains(&d.id) {
+                out.insert(d.id.clone(), d.ip.clone());
+            }
         }
         out
     };
 
     let (exchanges, active_sessions) = {
         let ex = state.exchange.read().unwrap();
-        let logs = ex.recent_logs(200);
+        let logs: Vec<_> = ex
+            .recent_logs(200)
+            .into_iter()
+            .filter(|l| {
+                let from_ok = l.from_id == "ALL" || l.from_id == "Shared" || valid_ids.contains(&l.from_id);
+                let to_ok = l.to_id == "ALL" || l.to_id == "Shared" || l.to_id == "Personal" || valid_ids.contains(&l.to_id);
+                from_ok && to_ok
+            })
+            .collect();
         let sessions: Vec<Value> = active_pairs
             .iter()
+            .filter(|(a_id, b_id)| valid_ids.contains(a_id) && valid_ids.contains(b_id))
             .map(|(a_id, b_id)| {
                 let a_name = name_map
                     .get(a_id)
@@ -3033,6 +3122,7 @@ async fn api_admin_dashboard(
 
     let pending_requests_json: Vec<Value> = pending_reqs
         .into_iter()
+        .filter(|r| valid_ids.contains(&r.from_id) && valid_ids.contains(&r.target_id))
         .map(|r| {
             let target_name = name_map
                 .get(&r.target_id)
@@ -3050,6 +3140,7 @@ async fn api_admin_dashboard(
 
     let vault_links_json: Vec<Value> = vault_links
         .into_iter()
+        .filter(|(viewer_id, vault_id)| valid_ids.contains(viewer_id) && valid_ids.contains(vault_id))
         .map(|(viewer_id, vault_id)| {
             let viewer_name = name_map
                 .get(&viewer_id)
@@ -3141,6 +3232,62 @@ struct AdminTerminatePeerReq {
     a_id: String,
     #[serde(rename = "bId")]
     b_id: String,
+}
+
+#[derive(Deserialize)]
+struct AdminDeleteUserReq {
+    #[serde(rename = "deviceId")]
+    device_id: String,
+}
+
+async fn api_admin_delete_user(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<AdminDeleteUserReq>,
+) -> Response {
+    if !is_admin_request(&state, &addr, &headers) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Only the host Admin can delete users",
+        );
+    }
+
+    let dev_id = body.device_id.trim().to_uppercase();
+    if dev_id.is_empty() || dev_id == ADMIN_ID {
+        return json_err(StatusCode::BAD_REQUEST, "Cannot delete the ADMIN host account");
+    }
+
+    let removed = match state.device_mgr.write().unwrap().delete_device(&dev_id) {
+        Ok(d) => d,
+        Err(e) => return json_err(StatusCode::NOT_FOUND, &e),
+    };
+
+    state.devices.write().unwrap().retain(|_, d| d.id != dev_id);
+    state.messaging.write().unwrap().purge_user(&dev_id);
+
+    let dev_folder = state.devices_dir.join(&dev_id);
+    let prof_folder = state.profile_dir.join(&dev_id);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::remove_dir_all(&dev_folder);
+        let _ = std::fs::remove_dir_all(&prof_folder);
+    })
+    .await;
+
+    invalidate_stats(&state);
+    state.security.write().unwrap().log(
+        "warn",
+        "127.0.0.1",
+        "admin_delete_user",
+        &format!("Admin deleted user {} ({})", removed.name, dev_id),
+    );
+
+    broadcast(&state, "devices", get_device_stats(&state));
+    broadcast(&state, "peer", json!({ "action": "revoked", "fromId": dev_id }));
+    broadcast(&state, "contact", json!({}));
+    broadcast(&state, "security", json!({ "audit": true }));
+
+    Json(json!({ "ok": true, "deletedId": dev_id })).into_response()
 }
 
 async fn api_admin_terminate_peer(
@@ -4077,6 +4224,14 @@ async fn api_list_files(
         let sec_f = section_filter.clone();
         let cat_f = cat_param.clone();
 
+        let valid_dev_ids: HashSet<String> = state
+            .device_mgr
+            .read()
+            .unwrap()
+            .registered_device_ids()
+            .into_iter()
+            .collect();
+
         let (mut items, cat_counts) = tokio::task::spawn_blocking(move || {
             let mut roots: Vec<(PathBuf, String)> = Vec::new();
             let want_owner = |id: &str| {
@@ -4104,7 +4259,7 @@ async fn api_list_files(
                         continue;
                     }
                     let id = entry.file_name().to_string_lossy().to_uppercase();
-                    if !want_owner(&id) {
+                    if !valid_dev_ids.contains(&id) || !want_owner(&id) {
                         continue;
                     }
                     let base = entry.path();
@@ -4196,6 +4351,9 @@ async fn api_list_files(
 
         if target_id != ADMIN_ID && !is_valid_device_id(&target_id) {
             return json_err(StatusCode::BAD_REQUEST, "Invalid vaultId");
+        }
+        if target_id != ADMIN_ID && !state.device_mgr.read().unwrap().exists(&target_id) {
+            return json_err(StatusCode::NOT_FOUND, "User does not exist");
         }
 
         let rec_dir = state.received_dir.clone();
@@ -5947,6 +6105,7 @@ async fn main() {
         .route("/api/storage/grant-all", post(api_storage_grant_all))
         .route("/api/admin/dashboard", get(api_admin_dashboard))
         .route("/api/admin/terminate-peer", post(api_admin_terminate_peer))
+        .route("/api/admin/delete-user", post(api_admin_delete_user))
         .route("/api/security/pin", post(api_security_pin_legacy))
         .route("/api/security/overview", get(api_security_overview))
         .route("/api/security/policy", post(api_security_policy))
@@ -5971,7 +6130,7 @@ async fn main() {
         .route("/api/notes/{id}", delete(api_delete_note))
         .merge(profile::router())
         .merge(messaging::router())
-        .route("/{*path}", get(|st, p| serve_static(st, Some(p))))
+        .route("/{*path}", get(|st, h, p| serve_static(st, h, Some(p))))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -6414,6 +6573,120 @@ mod security_tests {
         valid_cookie.insert(header::COOKIE, build_admin_cookie(&tok));
         assert!(is_admin_request(&state, &loopback_v6, &valid_cookie));
         assert!(!is_admin_request(&state, &loopback_v6, &HeaderMap::new()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_existent_users_hidden_and_delete_cleans_state() {
+        let tmp = temp_test_dir("ghost_users");
+        let state = make_test_state(&tmp);
+
+        let dev = state
+            .device_mgr
+            .write()
+            .unwrap()
+            .register_device("Phone One", "secret123", "192.168.1.40")
+            .unwrap();
+        let dev_id = dev.id.clone();
+        assert!(state.device_mgr.read().unwrap().exists(&dev_id));
+
+        // Insert both the real device and a non-existent ghost device into live map
+        {
+            let mut live = state.devices.write().unwrap();
+            live.insert(
+                1,
+                ConnectedDevice {
+                    id: dev_id.clone(),
+                    ip: "192.168.1.40".to_string(),
+                    name: "Phone One".to_string(),
+                    role: "device".to_string(),
+                    is_local: false,
+                    online: true,
+                },
+            );
+            live.insert(
+                2,
+                ConnectedDevice {
+                    id: "LD-9999".to_string(),
+                    ip: "192.168.1.99".to_string(),
+                    name: "Ghost".to_string(),
+                    role: "device".to_string(),
+                    is_local: false,
+                    online: true,
+                },
+            );
+        }
+
+        let stats = get_device_stats(&state);
+        let ids: Vec<&str> = stats["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert!(ids.contains(&dev_id.as_str()));
+        assert!(!ids.contains(&"LD-9999"));
+
+        // Grant All-Storage & delete user -> removed everywhere
+        state
+            .device_mgr
+            .write()
+            .unwrap()
+            .set_all_storage_grant(&dev_id, true);
+        assert!(state.device_mgr.write().unwrap().delete_device(&dev_id).is_ok());
+        assert!(!state.device_mgr.read().unwrap().exists(&dev_id));
+        assert!(!state
+            .device_mgr
+            .read()
+            .unwrap()
+            .has_all_storage_grant(&dev_id));
+        assert!(state
+            .device_mgr
+            .write()
+            .unwrap()
+            .delete_device(ADMIN_ID)
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn missing_html_route_serves_branded_error_page() {
+        let tmp = temp_test_dir("error_404");
+        let state = make_test_state(&tmp);
+
+        let mut html_hdrs = HeaderMap::new();
+        html_hdrs.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+        let resp = serve_static(
+            State(state.clone()),
+            html_hdrs,
+            Some(AxumPath("nonexistent-page".to_string())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "text/html; charset=utf-8"
+        );
+
+        let mut asset_hdrs = HeaderMap::new();
+        asset_hdrs.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+        let asset_resp = serve_static(
+            State(state),
+            asset_hdrs,
+            Some(AxumPath("missing.js".to_string())),
+        )
+        .await;
+        assert_eq!(asset_resp.status(), StatusCode::NOT_FOUND);
+        assert_ne!(
+            asset_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+            "text/html; charset=utf-8"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

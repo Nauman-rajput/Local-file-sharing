@@ -403,13 +403,85 @@
     return false;
   }
 
+  let splashDismissed = false;
+  function dismissSplashOverlay(immediate = false) {
+    if (splashDismissed) return;
+    splashDismissed = true;
+    const el = $('splashOverlay');
+    if (!el) return;
+    try { sessionStorage.setItem('ld_splash_done', '1'); } catch (_) {}
+    if (immediate) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.classList.add('splash-exit');
+    setTimeout(() => { el.classList.add('hidden'); }, 350);
+  }
+
+  function showErrorPage({ code = 'OFFLINE', title = 'Unable to Reach LocalDrop', message = 'Could not connect to the local server. Make sure LocalDrop Rust is running and both devices share the same Wi-Fi or LAN subnet.' } = {}) {
+    dismissSplashOverlay(true);
+    const el = $('errorOverlay');
+    if (!el) return;
+    if ($('errorCodeBadge')) $('errorCodeBadge').textContent = code;
+    if ($('errorTitle')) $('errorTitle').textContent = title;
+    if ($('errorMessage')) $('errorMessage').textContent = message;
+    el.classList.remove('hidden');
+  }
+
+  function hideErrorPage() {
+    const el = $('errorOverlay');
+    if (el) el.classList.add('hidden');
+  }
+
   async function init() {
     bindEvents();
     applyViewMode();
 
+    const params = new URLSearchParams(window.location.search);
+    const forceSplash = params.get('splash') === '1';
+    const forceError = params.get('error') === '1';
+    let splashAlreadyShown = false;
+    try { splashAlreadyShown = sessionStorage.getItem('ld_splash_done') === '1'; } catch (_) {}
+    const shouldShowSplash = forceSplash || (!splashAlreadyShown && !forceError);
+    const splashStart = Date.now();
+    if (!shouldShowSplash) {
+      dismissSplashOverlay(true);
+    } else {
+      const el = $('splashOverlay');
+      if (el) {
+        el.classList.remove('hidden', 'splash-exit');
+        el.addEventListener('click', () => dismissSplashOverlay(false), { once: true });
+      }
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') dismissSplashOverlay(false);
+      }, { once: true });
+    }
+
+    if (forceError) {
+      showErrorPage({
+        code: 'ERROR · Preview',
+        title: 'Signal Lost on Local LAN',
+        message: 'This is the LocalDrop Rust branded error page. Retry or return home to resume normal operation.',
+      });
+      return;
+    }
+
+    hideErrorPage();
+
+    const finishSplash = () => {
+      if (!shouldShowSplash) return;
+      const elapsed = Date.now() - splashStart;
+      const wait = Math.max(0, 1100 - elapsed);
+      setTimeout(() => dismissSplashOverlay(false), wait);
+    };
+
     try {
       await tryAutoPairFromUrl();
-      const auth = await fetch('/api/auth/status').then((r) => r.json());
+      const authRes = await fetch('/api/auth/status');
+      if (!authRes.ok) {
+        throw new Error(`Server returned HTTP ${authRes.status}`);
+      }
+      const auth = await authRes.json();
       if (auth.policy) state.policy = auth.policy;
       state.joinPinRequired = Boolean(auth.joinPinRequired);
       syncAuthStorageFlags(auth);
@@ -418,15 +490,18 @@
 
       if (auth.blocked) {
         showLockScreen('blocked');
+        finishSplash();
         return;
       }
       if (auth.approvalRequired) {
         showLockScreen('approval');
+        finishSplash();
         return;
       }
       if (!auth.authorized) {
         const lockMsg = auth.lockoutSeconds ? `Locked out for ${auth.lockoutSeconds}s due to failed attempts.` : '';
         showLockScreen('auth', lockMsg);
+        finishSplash();
         return;
       }
       showAppShell();
@@ -436,7 +511,13 @@
       updateIdentityUI();
       await loadAll();
       connectSSE();
+      finishSplash();
     } catch (err) {
+      showErrorPage({
+        code: 'OFFLINE · Server Unreachable',
+        title: 'Unable to Reach LocalDrop',
+        message: (err && err.message) ? `${err.message}. Verify LocalDrop Rust is running on the host laptop.` : 'Could not connect to the local server.',
+      });
       toast('Could not connect to LocalDrop server', 'error');
     }
   }
@@ -2436,21 +2517,13 @@
     const map = new Map();
     map.set('ADMIN', 'ADMIN (Laptop Host)');
 
-    const sources = [
-      ...(state.peers.online || []),
-      ...(state.peers.registered || []),
-      ...((state.adminDashboard && state.adminDashboard.users) || []),
-    ];
+    const sources = (state.adminDashboard && Array.isArray(state.adminDashboard.users))
+      ? state.adminDashboard.users
+      : (state.peers.registered || []);
     for (const u of sources) {
       if (u && u.id && u.id !== 'ADMIN') {
         const label = u.name && u.name !== u.id ? `${u.id} (${u.name})` : u.id;
         map.set(u.id, label);
-      }
-    }
-    for (const item of state.items || []) {
-      const oid = item.ownerId || (item.idRef && item.idRef.ownerId);
-      if (oid && oid !== 'ADMIN' && !map.has(oid)) {
-        map.set(oid, oid);
       }
     }
 
@@ -2809,9 +2882,12 @@
           ? `<div class="admin-user-perm-row"><span class="muted">All-Storage Access</span><span class="peer-status-badge admin">Always Granted</span></div>`
           : `<div class="admin-user-perm-row">
                <span class="muted">All-Storage: <strong>${u.allStorageGranted ? 'Granted' : 'Locked'}</strong></span>
-               <button type="button" class="btn btn-xs ${u.allStorageGranted ? 'btn-danger' : 'btn-primary'}" data-user-grant="${u.allStorageGranted ? 'false' : 'true'}" data-user-id="${escapeHtml(u.id)}">
-                 ${u.allStorageGranted ? 'Revoke' : 'Grant'}
-               </button>
+               <div style="display:flex;gap:6px;align-items:center;">
+                 <button type="button" class="btn btn-xs ${u.allStorageGranted ? 'btn-danger' : 'btn-primary'}" data-user-grant="${u.allStorageGranted ? 'false' : 'true'}" data-user-id="${escapeHtml(u.id)}">
+                   ${u.allStorageGranted ? 'Revoke' : 'Grant'}
+                 </button>
+                 <button type="button" class="btn btn-xs btn-danger" data-admin-delete-user="${escapeHtml(u.id)}" data-admin-delete-name="${escapeHtml(u.name || u.id)}" title="Delete user and hide everywhere">Delete</button>
+               </div>
              </div>`;
         return `
           <div class="admin-user-card ${u.online ? 'is-online' : ''}">
@@ -2848,6 +2924,24 @@
           grantAllStoragePermission(btn.dataset.userId, btn.dataset.userGrant === 'true');
         });
       });
+      usersGrid.querySelectorAll('[data-admin-delete-user]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const uid = btn.dataset.adminDeleteUser;
+          const uname = btn.dataset.adminDeleteName || uid;
+          if (!window.confirm(`Permanently delete user ${uname} (${uid}) and remove their vault, sessions, and logs from Admin view?`)) return;
+          try {
+            await apiFetch('/api/admin/delete-user', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ deviceId: uid }),
+            });
+            toast(`Deleted user ${uname} (${uid})`, 'info');
+            await Promise.all([loadAdminDashboard(), loadPeers(), loadContacts(), loadMessagesSummary(false)]);
+          } catch (err) {
+            toast(err.message || 'Failed to delete user', 'error');
+          }
+        });
+      });
     }
 
     // Section 4: Full File Exchange Logs Filter Dropdown + Render
@@ -2858,12 +2952,6 @@
     for (const u of users) {
       if (u && u.id && u.id !== 'ADMIN') {
         idMap.set(u.id, u.name && u.name !== u.id ? `${u.id} (${u.name})` : u.id);
-      }
-    }
-    for (const ex of exchanges) {
-      if (ex.fromId && !idMap.has(ex.fromId)) idMap.set(ex.fromId, ex.fromName ? `${ex.fromId} (${ex.fromName})` : ex.fromId);
-      if (ex.toId && ex.toId !== 'Shared' && ex.toId !== 'Personal' && !idMap.has(ex.toId)) {
-        idMap.set(ex.toId, ex.toName ? `${ex.toId} (${ex.toName})` : ex.toId);
       }
     }
     let optsHtml = '<option value="all">All Device IDs</option>';
@@ -4069,6 +4157,18 @@
 
   // Event Binding
   function bindEvents() {
+    // Error Page actions
+    if ($('btnErrorRetry')) {
+      $('btnErrorRetry').addEventListener('click', () => {
+        window.location.href = '/';
+      });
+    }
+    if ($('btnErrorHome')) {
+      $('btnErrorHome').addEventListener('click', () => {
+        window.location.href = '/';
+      });
+    }
+
     // Modal closers
     document.querySelectorAll('[data-close]').forEach((el) => {
       el.addEventListener('click', () => closeModal(el.dataset.close));

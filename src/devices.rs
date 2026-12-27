@@ -789,6 +789,34 @@ impl DeviceManager {
         list
     }
 
+    pub fn exists(&self, device_id: &str) -> bool {
+        let key = device_id.trim().to_uppercase();
+        key == ADMIN_ID || self.devices.contains_key(&key)
+    }
+
+    pub fn delete_device(&mut self, device_id: &str) -> Result<RegisteredDevice, String> {
+        let key = device_id.trim().to_uppercase();
+        if key.is_empty() || key == ADMIN_ID {
+            return Err("Cannot delete the ADMIN host account".to_string());
+        }
+        let removed = self
+            .devices
+            .remove(&key)
+            .ok_or_else(|| "User does not exist".to_string())?;
+        self.sessions.retain(|_, s| s.device_id != key);
+        for s in self.sessions.values_mut() {
+            s.unlocked_vaults.remove(&key);
+        }
+        self.admin_unlocked_vaults.remove(&key);
+        self.peer_grants.retain(|(a, b)| a != &key && b != &key);
+        self.peer_requests
+            .retain(|(from, target), _| from != &key && target != &key);
+        self.all_storage_granted.remove(&key);
+        self.all_storage_pending.remove(&key);
+        self.save();
+        Ok(removed)
+    }
+
     pub fn revoke_all_sessions(&mut self) {
         self.sessions.clear();
         self.peer_grants.clear();
