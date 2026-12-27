@@ -1199,6 +1199,7 @@
         const ev = JSON.parse(e.data);
         const myId = state.me ? state.me.id : null;
         if (ev.action === 'request' && ev.targetId === myId) {
+          playNotificationSound('approval');
           toast(`📨 ${ev.fromId} (${ev.fromName || ev.fromId}) wants to share files with you!`, 'info');
         } else if (ev.action === 'accepted') {
           const otherId = ev.fromId === myId ? ev.targetId : ev.fromId;
@@ -1239,12 +1240,14 @@
         if (isLocal) {
           scheduleAdminDashboardRefresh();
           if (ev.action === 'request') {
+            playNotificationSound('approval');
             toast(`🗄️ ${ev.deviceId} (${ev.deviceName || ev.deviceId}) requested All-Storage access!`, 'info');
           }
         } else if (myId && ev.deviceId === myId) {
           if (ev.action === 'granted') {
             state.allStorageGranted = true;
             state.allStoragePending = false;
+            playNotificationSound('approval');
             toast('🗄️ Admin granted All-Storage access!', 'success');
             syncFilePanelVisibility();
             if (state.scope === 'all_storage') {
@@ -1307,7 +1310,13 @@
     es.addEventListener('profile', () => {
       scheduleProfileRefresh();
     });
-    es.addEventListener('security', async () => {
+    es.addEventListener('security', async (e) => {
+      try {
+        const secEv = e && e.data ? JSON.parse(e.data) : null;
+        if (secEv && secEv.pendingAdded && state.info && state.info.isLocal) {
+          playNotificationSound('approval');
+        }
+      } catch (_) {}
       try {
         const auth = await fetch('/api/auth/status').then((r) => r.json());
         if (auth.policy) state.policy = auth.policy;
@@ -2955,25 +2964,89 @@
     }
   }, true);
 
-  function playMessageChime() {
-    if (!state.settings || !state.settings.messageSounds) return;
+  let sharedAudioCtx = null;
+  let lastNotifSoundAt = 0;
+
+  function ensureAudioContext() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    return sharedAudioCtx;
+  }
+
+  function unlockAudioContext() {
     try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(660, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
-      gain.gain.setValueAtTime(0.06, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.24);
-      setTimeout(() => { try { ctx.close(); } catch (_) {} }, 350);
+      const ctx = ensureAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
     } catch (_) {}
+  }
+
+  function scheduleTone(ctx, freq, startOffset, duration, peakGain = 0.06, type = 'sine') {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const start = ctx.currentTime + startOffset;
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(peakGain, start + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + duration + 0.02);
+  }
+
+  function playNotificationSound(kind = 'info', force = false) {
+    if (!force && (!state.settings || !state.settings.messageSounds)) return;
+    const now = Date.now();
+    if (!force && now - lastNotifSoundAt < 250) return;
+    lastNotifSoundAt = now;
+    try {
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      if (kind === 'file_received') {
+        // Uplifting 3-note arpeggio: C5 -> E5 -> G5
+        scheduleTone(ctx, 523.25, 0.0, 0.22, 0.065, 'sine');
+        scheduleTone(ctx, 659.25, 0.075, 0.22, 0.06, 'sine');
+        scheduleTone(ctx, 783.99, 0.15, 0.30, 0.055, 'sine');
+      } else if (kind === 'send_ok' || kind === 'file_sent') {
+        // Crisp gentle confirmation: D5 -> A5
+        scheduleTone(ctx, 587.33, 0.0, 0.16, 0.045, 'sine');
+        scheduleTone(ctx, 880.0, 0.07, 0.22, 0.04, 'sine');
+      } else if (kind === 'approval') {
+        // Attentive two-pulse bell chime: F#5 -> B5
+        scheduleTone(ctx, 739.99, 0.0, 0.18, 0.06, 'triangle');
+        scheduleTone(ctx, 987.77, 0.11, 0.28, 0.055, 'triangle');
+      } else {
+        // Warm rising chime for private messages / general notices: E5 -> A5
+        scheduleTone(ctx, 659.25, 0.0, 0.16, 0.055, 'sine');
+        scheduleTone(ctx, 880.0, 0.08, 0.24, 0.05, 'sine');
+      }
+    } catch (_) {}
+  }
+
+  function playMessageChime() {
+    playNotificationSound('message');
+  }
+
+  function updateSoundToggleUI() {
+    const enabled = Boolean(state.settings && state.settings.messageSounds);
+    const btn = $('btnNotifSoundToggle');
+    if (btn) {
+      btn.textContent = enabled ? '🔊 On' : '🔇 Off';
+      btn.setAttribute('aria-pressed', String(enabled));
+      btn.title = enabled ? 'Notification sounds ON — click to mute' : 'Notification sounds OFF — click to unmute';
+    }
+    if ($('setMessageSounds')) {
+      $('setMessageSounds').checked = enabled;
+    }
   }
 
   function applySettingsToUI(settings) {
@@ -2993,6 +3066,7 @@
     }
     if ($('setAutoAcceptContacts')) $('setAutoAcceptContacts').checked = Boolean(settings.autoAcceptContacts);
     if ($('setMessageSounds')) $('setMessageSounds').checked = Boolean(settings.messageSounds);
+    updateSoundToggleUI();
   }
 
   async function loadProfile() {
@@ -3130,8 +3204,11 @@
     return (state.contacts.contacts || []).some((c) => c.id === id);
   }
 
-  async function loadContacts() {
+  async function loadContacts(fromSse = false) {
     try {
+      const prevIncoming = (state.contacts && Array.isArray(state.contacts.incoming))
+        ? state.contacts.incoming.length
+        : 0;
       const data = await apiFetch('/api/contacts');
       state.contacts = {
         contacts: Array.isArray(data.contacts) ? data.contacts : [],
@@ -3140,6 +3217,9 @@
       };
       const pendBadge = $('contactsPendingBadge');
       const incCount = state.contacts.incoming.length;
+      if (fromSse && incCount > prevIncoming) {
+        playNotificationSound('approval');
+      }
       if (pendBadge) {
         pendBadge.textContent = String(incCount);
         pendBadge.classList.toggle('hidden', incCount === 0);
@@ -3350,14 +3430,13 @@
         badge.classList.toggle('hidden', state.messages.totalUnread === 0);
       }
 
-      if (fromSse && state.messages.totalUnread > prevUnread) {
-        playMessageChime();
-      }
+      let pushedMsgNotif = false;
       const nextUnreads = {};
       for (const t of state.messages.threads) {
         const prevT = state.prevThreadUnreads[t.id] || 0;
         nextUnreads[t.id] = t.unread || 0;
         if (fromSse && (t.unread || 0) > prevT) {
+          pushedMsgNotif = true;
           const fromLabel = t.name && t.name !== t.id ? `${t.name} (${t.id})` : t.id;
           pushNotification({
             type: 'message',
@@ -3368,6 +3447,9 @@
             dedupKey: `msg:${t.id}:${t.lastTime}`,
           });
         }
+      }
+      if (fromSse && !pushedMsgNotif && state.messages.totalUnread > prevUnread) {
+        playMessageChime();
       }
       state.prevThreadUnreads = nextUnreads;
       renderChatThreads();
@@ -3552,7 +3634,7 @@
     if (state.contactRefreshTimer) clearTimeout(state.contactRefreshTimer);
     state.contactRefreshTimer = setTimeout(() => {
       state.contactRefreshTimer = null;
-      loadContacts();
+      loadContacts(true);
       loadMessagesSummary(false);
     }, 200);
   }
@@ -3595,7 +3677,7 @@
     } catch (_) {}
   }
 
-  function pushNotification({ type, title, body, targetTab = 'home', peerId = '', dedupKey = '' }) {
+  function pushNotification({ type, title, body, targetTab = 'home', peerId = '', dedupKey = '', silent = false }) {
     const now = Date.now();
     if (dedupKey) {
       const prevTs = state.recentNotifKeys.get(dedupKey);
@@ -3623,6 +3705,9 @@
     updateNotifBadge();
     renderHomeRecentActivity();
     if (state.notifOpen) renderNotificationCenter();
+    if (!silent) {
+      playNotificationSound(type || 'info');
+    }
   }
 
   function getLivePendingApprovals() {
@@ -4017,6 +4102,34 @@
     document.addEventListener('click', () => {
       if (state.notifOpen) setNotifDropdownOpen(false);
     });
+    // Unlock Web Audio API on first user interaction so SSE chimes play reliably
+    ['pointerdown', 'keydown', 'touchstart'].forEach((evt) => {
+      document.addEventListener(evt, unlockAudioContext, { passive: true });
+    });
+    updateSoundToggleUI();
+    if ($('btnNotifSoundToggle')) {
+      $('btnNotifSoundToggle').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const nextVal = !(state.settings && state.settings.messageSounds);
+        state.settings.messageSounds = nextVal;
+        updateSoundToggleUI();
+        if (nextVal) {
+          unlockAudioContext();
+          playNotificationSound('send_ok', true);
+          toast('Notification sounds enabled', 'info');
+        } else {
+          toast('Notification sounds muted', 'info');
+        }
+        await saveProfileSettings({ messageSounds: nextVal }, false);
+      });
+    }
+    if ($('btnTestSound')) {
+      $('btnTestSound').addEventListener('click', () => {
+        unlockAudioContext();
+        playNotificationSound('file_received', true);
+        toast('Notification sound preview', 'info');
+      });
+    }
     $('btnNotifMarkRead').addEventListener('click', () => {
       state.notifications.forEach((n) => { n.read = true; });
       saveStoredNotifications();
@@ -4142,6 +4255,7 @@
         autoAcceptContacts: $('setAutoAcceptContacts').checked,
         messageSounds: $('setMessageSounds').checked,
       }, true);
+      updateSoundToggleUI();
     });
     $('contactSearchInput').addEventListener('input', (e) => {
       state.contactSearch = e.target.value;

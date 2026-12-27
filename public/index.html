@@ -129,6 +129,7 @@
               <div class="notif-head">
                 <strong>Notifications</strong>
                 <div class="notif-head-actions">
+                  <button id="btnNotifSoundToggle" class="btn btn-xs btn-ghost" type="button" title="Toggle notification sounds" aria-pressed="true">🔊 On</button>
                   <button id="btnNotifMarkRead" class="btn btn-xs btn-ghost" type="button">Mark all read</button>
                   <button id="btnNotifClear" class="btn btn-xs btn-ghost" type="button">Clear</button>
                 </div>
@@ -870,12 +871,15 @@
               </label>
               <label class="toggle-row">
                 <div>
-                  <strong>Message Sounds</strong>
-                  <div class="muted small-text">Play a soft chime when a new private message arrives</div>
+                  <strong>Notification Sounds</strong>
+                  <div class="muted small-text">Play studio chimes for received files, uploads, approvals, and private messages</div>
                 </div>
                 <input type="checkbox" id="setMessageSounds" />
               </label>
-              <button id="btnSaveSettings" type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <button id="btnSaveSettings" type="submit" class="btn btn-primary btn-sm">Save Settings</button>
+                <button id="btnTestSound" type="button" class="btn btn-xs btn-ghost">Test Sound</button>
+              </div>
             </form>
           </div>
         </div>
