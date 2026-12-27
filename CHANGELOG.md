@@ -2,6 +2,14 @@
 
 All notable changes to **LocalDrop Rust** are documented in this file.
 
+## [1.0.1] - 2026-12-27
+
+### Added
+- **Pre-Compiled Windows Binary on GitHub:** Tracked `localdrop.exe` in the repository root so users can download and launch immediately without installing Rust or Cargo.
+- **Automated Windows Setup Wizard (`setup.bat` & `setup.ps1`):** Checks OS/architecture, verifies `localdrop.exe` (or auto-installs Rust via `winget` / `rustup-init.exe` and compiles if missing or `-Rebuild` is passed), prepares categorized storage folders, detects LAN IPv4 / port `8080`, configures the `LocalSubnet`-only Windows Firewall rule, creates a Desktop shortcut with `public/logo.ico`, and optionally launches LocalDrop. Supports `-CheckOnly`, `-NoLaunch`, `-NoFirewall`, `-NoShortcut`, and `-Rebuild`.
+- **Multi-Size Windows App Icon:** Added `public/logo.ico` (`256×256`, `64×64`, `32×32`) for the Desktop shortcut.
+- **Automated GitHub Releases Workflow (`.github/workflows/release.yml`):** Publishes tagged releases with `localdrop.exe`, portable `LocalDrop-Rust-<tag>-win64.zip`, `setup.bat`, `setup.ps1`, and `SHA256SUMS.txt`.
+
 ## [1.0.0] - 2026-12-27
 
 Initial production release of **LocalDrop Rust** — a zero-cloud, hardened, high-speed local IP file sharing, multi-device vault, and private chat platform built with Rust (`Axum 0.8 + Tokio`).

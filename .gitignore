@@ -1,6 +1,7 @@
-# Rust build artifacts & compiled binaries
+# Rust build artifacts & compiled binaries (keep pre-compiled launcher binary tracked)
 /target/
 *.exe
+!localdrop.exe
 *.pdb
 
 # Runtime state (password hashes, sessions, chats, contacts, exchange logs, notes)

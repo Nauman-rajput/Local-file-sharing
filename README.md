@@ -12,6 +12,7 @@
 [![Local-First](https://img.shields.io/badge/Architecture-Zero_Cloud_%7C_LAN_Only-1d4ed8)](#security-architecture--requirements)
 [![Security](https://img.shields.io/badge/LAN_Security-Hardened-b91c1c)](#security-requirements-checklist)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Nauman-rajput/Local-file-sharing?label=Release&color=2bc9bb)](https://github.com/Nauman-rajput/Local-file-sharing/releases/latest)
 
 *Blazing-fast **Laptop ↔ Mobile ↔ Tablet** file transfers, persistent device vaults, per-session peer consent, admin audit trails, and 1-to-1 private messaging — compiled into a single native Rust binary.*
 
@@ -238,9 +239,15 @@ LocalDrop-Rust/
 │   ├── redesign.css    # Additive visual refresh, splash animations, and responsive refinements
 │   ├── app.js          # Client logic, parallel uploader, live SSE sync, sound engine, chat, notifications
 │   ├── logo.png        # 512×512 custom LocalDrop logo (embedded fallback)
+│   ├── logo.ico        # Multi-size Windows icon (256/64/32) for Desktop shortcut
 │   └── logo.svg        # Vector browser tab favicon
-├── .github/            # Issue and Pull Request templates
-├── start.bat           # One-click build (if missing) & launch helper
+├── .github/
+│   └── workflows/
+│       └── release.yml # Automated GitHub Release workflow (EXE, ZIP, SHA256SUMS)
+├── localdrop.exe       # Pre-compiled Windows 64-bit native binary (ready to launch)
+├── setup.bat           # Double-click setup & requirements checker launcher
+├── setup.ps1           # Automated Windows setup wizard (binary/Rust, folders, firewall, shortcut)
+├── start.bat           # One-click launch helper
 ├── allow-firewall.bat  # Hardened LocalSubnet-only Windows Firewall rule installer
 ├── Cargo.toml          # Dependencies & release optimization profile (opt-level=3, LTO, strip)
 ├── Cargo.lock          # Pinned dependency versions
@@ -263,17 +270,26 @@ LocalDrop-Rust/
 - **Build Toolchain:** [Rust](https://rustup.rs/) `1.75+` and `Cargo` (required on first run if `localdrop.exe` is not yet built).
 - **Network:** Devices connected to the same local Wi-Fi, Ethernet, router/extender, or mobile hotspot subnet.
 
-### Quick Start
+### Quick Start (No Rust Required!)
 
-1. **Clone the repository:**
+> [!TIP]
+> **Pre-compiled `localdrop.exe` is included!** Download the latest portable bundle from [GitHub Releases](https://github.com/Nauman-rajput/Local-file-sharing/releases/latest) or clone this repository directly — no compiler needed on Windows 10/11 64-bit.
+
+1. **Clone or Download:**
    ```powershell
    git clone https://github.com/Nauman-rajput/Local-file-sharing.git
    cd Local-file-sharing
    ```
-2. **Launch with one click:**
-   Double-click **`start.bat`**. If `localdrop.exe` does not exist yet, it automatically runs `cargo build --release`, copies the compiled binary, starts the server, and opens `http://localhost:8080`.
-3. **Allow LAN traffic through Windows Firewall (first time only):**
-   Run **`allow-firewall.bat`** as **Administrator**. This adds inbound rules restricted strictly to `remoteip=LocalSubnet` (never open to the public internet).
+   *(Or extract `LocalDrop-Rust-v1.0.1-win64.zip` from Releases.)*
+2. **Run Automated Setup (`setup.bat`):**
+   Double-click **`setup.bat`**. It automatically checks your system, verifies `localdrop.exe` (or installs Rust & builds if missing), creates categorized storage folders, detects your LAN IP & port `8080`, configures the hardened `LocalSubnet`-only Windows Firewall rule, creates a Desktop shortcut with the LocalDrop icon, and offers to launch immediately.
+   ```powershell
+   # Optional flags:
+   .\setup.bat -CheckOnly   # Verify requirements without modifying anything
+   .\setup.bat -Rebuild     # Force rebuild localdrop.exe from source
+   ```
+3. **Daily Launch (`start.bat`):**
+   Double-click **`start.bat`** (or the Desktop shortcut) to start the server and open **`http://localhost:8080`** (auto-Admin).
 4. **Connect mobile / other devices:**
    Scan the QR code shown in the UI or open the displayed local IP (e.g., `http://192.168.1.15:8080`) in your device browser.
 
