@@ -86,7 +86,7 @@ async fn api_profile_get(
         "role": dev.role,
         "bio": dev.bio,
         "deviceModel": dev.device_model,
-        "hasAvatar": !dev.avatar_ext.is_empty(),
+        "hasAvatar": dev.has_avatar(),
         "avatarUrl": format!("/api/profile/{}/avatar", dev.id),
         "createdAt": dev.created_at,
         "updatedAt": dev.updated_at,
@@ -415,11 +415,12 @@ async fn api_profile_avatar_delete(
         Err(resp) => return resp,
     };
     remove_avatar_files(&state, &caller.id);
+    let cleared_ext = if caller.id == ADMIN_ID { "none" } else { "" };
     if let Err(e) = state
         .device_mgr
         .write()
         .unwrap()
-        .set_avatar_ext(&caller.id, "")
+        .set_avatar_ext(&caller.id, cleared_ext)
     {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
@@ -462,22 +463,19 @@ async fn api_profile_public(
             .values()
             .any(|d| d.id == target);
     let (name, role, bio, device_model, has_avatar, created_at) = match dev {
-        Some(d) => (
-            d.name,
-            d.role,
-            d.bio,
-            d.device_model,
-            !d.avatar_ext.is_empty(),
-            d.created_at,
-        ),
+        Some(d) => {
+            let has_av = d.has_avatar();
+            (d.name, d.role, d.bio, d.device_model, has_av, d.created_at)
+        }
         None if target == ADMIN_ID => {
             let admin = state.device_mgr.read().unwrap().admin_device();
+            let has_av = admin.has_avatar();
             (
                 admin.name,
                 admin.role,
                 admin.bio,
                 admin.device_model,
-                !admin.avatar_ext.is_empty(),
+                has_av,
                 admin.created_at,
             )
         }
@@ -499,7 +497,7 @@ async fn api_profile_public(
     .into_response()
 }
 
-async fn api_profile_avatar_serve(
+pub(crate) async fn api_profile_avatar_serve(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -510,9 +508,27 @@ async fn api_profile_avatar_serve(
     }
     let target = id.trim().to_uppercase();
     let ext = match state.device_mgr.read().unwrap().get_device(&target) {
-        Some(d) if !d.avatar_ext.is_empty() => d.avatar_ext,
-        _ => return json_err(StatusCode::NOT_FOUND, "No avatar set"),
+        Some(d) => d.avatar_ext,
+        None if target == ADMIN_ID => String::new(),
+        None => return json_err(StatusCode::NOT_FOUND, "No avatar set"),
     };
+    if ext == "none" {
+        return json_err(StatusCode::NOT_FOUND, "No avatar set");
+    }
+    if ext.is_empty() {
+        if target == ADMIN_ID {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "image/png"),
+                    (header::CACHE_CONTROL, "private, max-age=300"),
+                ],
+                crate::app::router::EMBED_LOGO_PNG,
+            )
+                .into_response();
+        }
+        return json_err(StatusCode::NOT_FOUND, "No avatar set");
+    }
     let mime = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -529,6 +545,15 @@ async fn api_profile_avatar_serve(
                 (header::CACHE_CONTROL, "private, max-age=60".to_string()),
             ],
             bytes,
+        )
+            .into_response(),
+        Err(_) if target == ADMIN_ID => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "private, max-age=300"),
+            ],
+            crate::app::router::EMBED_LOGO_PNG,
         )
             .into_response(),
         Err(_) => json_err(StatusCode::NOT_FOUND, "Avatar file missing"),

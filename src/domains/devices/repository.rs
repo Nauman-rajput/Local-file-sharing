@@ -115,10 +115,12 @@ impl DeviceManager {
             }
         }
 
-        // Ensure ADMIN record exists (password optional until configured by host)
-        devices
-            .entry(ADMIN_ID.to_string())
-            .or_insert_with(|| blank_device(ADMIN_ID, &admin_default_name, "admin"));
+        // Ensure ADMIN record exists with clean default name and hostname as device model
+        devices.entry(ADMIN_ID.to_string()).or_insert_with(|| {
+            let mut admin = blank_device(ADMIN_ID, "Admin", "admin");
+            admin.device_model = admin_default_name.clone();
+            admin
+        });
 
         Self {
             storage_file,
@@ -161,10 +163,11 @@ impl DeviceManager {
     }
 
     pub fn admin_device(&self) -> RegisteredDevice {
-        self.devices
-            .get(ADMIN_ID)
-            .cloned()
-            .unwrap_or_else(|| blank_device(ADMIN_ID, &self.admin_default_name, "admin"))
+        self.devices.get(ADMIN_ID).cloned().unwrap_or_else(|| {
+            let mut admin = blank_device(ADMIN_ID, "Admin", "admin");
+            admin.device_model = self.admin_default_name.clone();
+            admin
+        })
     }
 
     pub fn set_admin_password_hash(

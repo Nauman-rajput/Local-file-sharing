@@ -84,6 +84,14 @@ pub struct PublicDevice {
 }
 
 impl RegisteredDevice {
+    pub fn has_avatar(&self) -> bool {
+        if self.id == ADMIN_ID {
+            self.avatar_ext != "none"
+        } else {
+            !self.avatar_ext.is_empty() && self.avatar_ext != "none"
+        }
+    }
+
     pub fn to_public(&self) -> PublicDevice {
         PublicDevice {
             id: self.id.clone(),
@@ -94,7 +102,7 @@ impl RegisteredDevice {
             has_password: !self.password_hash.is_empty(),
             bio: self.bio.clone(),
             device_model: self.device_model.clone(),
-            has_avatar: !self.avatar_ext.is_empty(),
+            has_avatar: self.has_avatar(),
         }
     }
 }

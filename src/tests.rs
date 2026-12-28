@@ -12,6 +12,7 @@ use crate::domains::file_transfer::upload::{
 };
 use crate::domains::file_transfer::zip::{self as zip_stream, validate_zip32_limits, ZipEntry};
 use crate::domains::messaging::repository as messaging;
+use crate::domains::profiles::api::api_profile_avatar_serve;
 use crate::infrastructure::filesystem::safe_paths::resolve_scoped_path;
 use crate::infrastructure::filesystem::temp_uploads::{
     cleanup_orphaned_part_files, ActiveUploadTracker, MAX_ACTIVE_UPLOADS_PER_DEVICE,
@@ -1123,6 +1124,60 @@ async fn phase3_static_es_modules_served_and_traversal_blocked() {
     )
     .await;
     assert_eq!(trav.status(), StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn admin_default_profile_and_builtin_logo_avatar() {
+    let tmp = temp_test_dir("admin_profile");
+    let state = make_test_state(&tmp);
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50123);
+
+    // Fresh ADMIN gets clean display name "Admin", hostname in device_model, and built-in logo avatar
+    let admin = state.device_mgr.read().unwrap().admin_device();
+    assert_eq!(admin.name, "Admin");
+    assert_eq!(admin.device_model, "TestHost");
+    assert!(admin.has_avatar());
+
+    // Even with an empty Profile/ADMIN/ folder, /api/profile/ADMIN/avatar returns embedded PNG logo
+    let resp = api_profile_avatar_serve(
+        State(state.clone()),
+        ConnectInfo(loopback),
+        HeaderMap::new(),
+        AxumPath("ADMIN".to_string()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/png"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(body.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+
+    // Removing Admin avatar sets "none" -> has_avatar() false & 404
+    state
+        .device_mgr
+        .write()
+        .unwrap()
+        .set_avatar_ext(ADMIN_ID, "none")
+        .unwrap();
+    assert!(!state.device_mgr.read().unwrap().admin_device().has_avatar());
+    let removed_resp = api_profile_avatar_serve(
+        State(state),
+        ConnectInfo(loopback),
+        HeaderMap::new(),
+        AxumPath("ADMIN".to_string()),
+    )
+    .await;
+    assert_eq!(removed_resp.status(), StatusCode::NOT_FOUND);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

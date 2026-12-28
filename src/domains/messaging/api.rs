@@ -38,7 +38,7 @@ fn peer_public_json(state: &AppState, id: &str) -> Value {
             "role": d.role,
             "bio": d.bio,
             "deviceModel": d.device_model,
-            "hasAvatar": !d.avatar_ext.is_empty(),
+            "hasAvatar": d.has_avatar(),
             "avatarUrl": format!("/api/profile/{}/avatar", d.id),
             "online": online,
         }),
@@ -50,7 +50,7 @@ fn peer_public_json(state: &AppState, id: &str) -> Value {
                 "role": "admin",
                 "bio": admin.bio,
                 "deviceModel": admin.device_model,
-                "hasAvatar": !admin.avatar_ext.is_empty(),
+                "hasAvatar": admin.has_avatar(),
                 "avatarUrl": format!("/api/profile/{}/avatar", ADMIN_ID),
                 "online": true,
             })

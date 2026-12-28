@@ -122,8 +122,12 @@ export function getCategoryIcon(cat) {
 
 export function getInitials(name, id) {
   const src = String(name || id || '?').trim();
-  const parts = src.split(/\s+/).filter(Boolean);
+  const parts = src
+    .split(/\s+/)
+    .map((p) => p.replace(/^[^a-zA-Z0-9]+/, ''))
+    .filter(Boolean);
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return src.slice(0, 2).toUpperCase();
 }
 

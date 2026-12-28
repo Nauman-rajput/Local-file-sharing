@@ -67,6 +67,9 @@ export function setProfileTab(tab) {
   $('profPanelSecurity').classList.toggle('hidden', tab !== 'security');
   $('profPanelContacts').classList.toggle('hidden', tab !== 'contacts');
 
+  const modalBody = document.querySelector('#profileModal .modal-body');
+  if (modalBody) modalBody.scrollTop = 0;
+
   if (tab === 'profile' || tab === 'settings') {
     loadProfile();
   } else if (tab === 'security') {
