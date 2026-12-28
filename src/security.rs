@@ -6,10 +6,23 @@ use std::{
 };
 
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
+pub const MAX_IP_FAILED_ATTEMPTS: u32 = 15;
 pub const LOCKOUT_DURATION: Duration = Duration::from_secs(5 * 60);
 pub const MAX_REGISTRATIONS_PER_WINDOW: usize = 5;
 pub const REGISTRATION_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const MAX_AUDIT_ENTRIES: usize = 60;
+
+/// Progressive backoff delay (ms) applied to repeated failed auth attempts so brute force slows
+/// even before hard lockout triggers.
+pub fn progressive_delay_ms(attempt_count: u32) -> u64 {
+    match attempt_count {
+        0 | 1 => 0,
+        2 => 200,
+        3 => 450,
+        4 => 900,
+        _ => 1500,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditEvent {
@@ -57,6 +70,7 @@ pub struct SecurityManager {
     pub blocked_ips: HashSet<String>,
     pub pending_devices: HashMap<String, PendingDevice>, // ip -> pending info
     pub failed_attempts: HashMap<String, FailedAttemptRecord>,
+    pub ip_failed_attempts: HashMap<String, FailedAttemptRecord>,
     pub registration_times: HashMap<String, VecDeque<Instant>>,
     pub audit_log: VecDeque<AuditEvent>,
 }
@@ -126,6 +140,7 @@ impl SecurityManager {
             blocked_ips: HashSet::new(),
             pending_devices: HashMap::new(),
             failed_attempts: HashMap::new(),
+            ip_failed_attempts: HashMap::new(),
             registration_times: HashMap::new(),
             audit_log: VecDeque::with_capacity(MAX_AUDIT_ENTRIES),
         };
@@ -160,66 +175,146 @@ impl SecurityManager {
         self.blocked_ips.contains(ip)
     }
 
+    fn attempt_key(ip: &str, account: &str) -> String {
+        let acct = account.trim().to_uppercase();
+        if acct.is_empty() || acct == "_" {
+            ip.to_string()
+        } else {
+            format!("{}|{}", ip, acct)
+        }
+    }
+
+    fn check_record_lockout(rec: &mut FailedAttemptRecord) -> Option<u64> {
+        if let Some(until) = rec.locked_until {
+            let now = Instant::now();
+            if until > now {
+                return Some((until - now).as_secs().max(1));
+            }
+            rec.locked_until = None;
+            rec.count = 0;
+        }
+        None
+    }
+
     /// Returns remaining lockout seconds if IP is currently rate-limited.
     pub fn lockout_remaining_secs(&mut self, ip: &str) -> Option<u64> {
+        if let Some(rec) = self.ip_failed_attempts.get_mut(ip) {
+            if let Some(secs) = Self::check_record_lockout(rec) {
+                return Some(secs);
+            }
+        }
         if let Some(rec) = self.failed_attempts.get_mut(ip) {
-            if let Some(until) = rec.locked_until {
-                let now = Instant::now();
-                if until > now {
-                    return Some((until - now).as_secs().max(1));
-                } else {
-                    rec.locked_until = None;
-                    rec.count = 0;
-                }
+            if let Some(secs) = Self::check_record_lockout(rec) {
+                return Some(secs);
             }
         }
         None
     }
 
-    pub fn record_failed_attempt(&mut self, ip: &str) -> (u32, Option<u64>) {
+    /// Checks combined `(ip, account)` lockout as well as the higher IP-wide brute-force ceiling
+    /// so multiple legitimate users behind one NAT/router are not locked out by one account's typos.
+    pub fn lockout_remaining_secs_for(&mut self, ip: &str, account: &str) -> Option<u64> {
+        if let Some(rec) = self.ip_failed_attempts.get_mut(ip) {
+            if let Some(secs) = Self::check_record_lockout(rec) {
+                return Some(secs);
+            }
+        }
+        let key = Self::attempt_key(ip, account);
+        if let Some(rec) = self.failed_attempts.get_mut(&key) {
+            if let Some(secs) = Self::check_record_lockout(rec) {
+                return Some(secs);
+            }
+        }
+        None
+    }
+
+    pub fn record_failed_attempt_for(&mut self, ip: &str, account: &str) -> (u32, Option<u64>) {
         let now = Instant::now();
-        let entry = self
+        let key = Self::attempt_key(ip, account);
+        let acct_entry = self
             .failed_attempts
+            .entry(key)
+            .or_insert(FailedAttemptRecord {
+                count: 0,
+                locked_until: None,
+                last: now,
+            });
+        if acct_entry.last.elapsed() > LOCKOUT_DURATION {
+            acct_entry.count = 0;
+            acct_entry.locked_until = None;
+        }
+        acct_entry.last = now;
+        acct_entry.count += 1;
+        let acct_count = acct_entry.count;
+        let acct_locked = if acct_count >= MAX_FAILED_ATTEMPTS {
+            acct_entry.locked_until = Some(Instant::now() + LOCKOUT_DURATION);
+            Some(LOCKOUT_DURATION.as_secs())
+        } else {
+            None
+        };
+
+        // Track higher IP-wide ceiling across accounts to stop distributed/password-spray attacks
+        let ip_entry = self
+            .ip_failed_attempts
             .entry(ip.to_string())
             .or_insert(FailedAttemptRecord {
                 count: 0,
                 locked_until: None,
                 last: now,
             });
-        if entry.last.elapsed() > LOCKOUT_DURATION {
-            entry.count = 0;
-            entry.locked_until = None;
+        if ip_entry.last.elapsed() > LOCKOUT_DURATION {
+            ip_entry.count = 0;
+            ip_entry.locked_until = None;
         }
-        entry.last = now;
-        entry.count += 1;
-        let count = entry.count;
-        if count >= MAX_FAILED_ATTEMPTS {
-            entry.locked_until = Some(Instant::now() + LOCKOUT_DURATION);
-            let secs = LOCKOUT_DURATION.as_secs();
+        ip_entry.last = now;
+        ip_entry.count += 1;
+        let ip_locked = if ip_entry.count >= MAX_IP_FAILED_ATTEMPTS {
+            ip_entry.locked_until = Some(Instant::now() + LOCKOUT_DURATION);
+            Some(LOCKOUT_DURATION.as_secs())
+        } else {
+            None
+        };
+
+        let locked = ip_locked.or(acct_locked);
+        if let Some(secs) = locked {
             self.log(
                 "danger",
                 ip,
                 "lockout",
                 &format!(
                     "Locked out for {}s after {} failed auth attempts",
-                    secs, count
+                    secs, acct_count
                 ),
             );
-            (count, Some(secs))
+            (acct_count, Some(secs))
         } else {
             self.log(
                 "warn",
                 ip,
                 "auth_failed",
-                &format!("Incorrect password/PIN ({}/{})", count, MAX_FAILED_ATTEMPTS),
+                &format!(
+                    "Incorrect password/PIN ({}/{})",
+                    acct_count, MAX_FAILED_ATTEMPTS
+                ),
             );
-            (count, None)
+            (acct_count, None)
         }
+    }
+
+    pub fn record_failed_attempt(&mut self, ip: &str) -> (u32, Option<u64>) {
+        self.record_failed_attempt_for(ip, "_")
     }
 
     #[allow(dead_code)]
     pub fn clear_failed_attempts(&mut self, ip: &str) {
-        self.failed_attempts.remove(ip);
+        self.failed_attempts
+            .retain(|k, _| k != ip && !k.starts_with(&format!("{}|", ip)));
+        self.ip_failed_attempts.remove(ip);
+    }
+
+    pub fn clear_failed_attempts_for(&mut self, ip: &str, account: &str) {
+        let key = Self::attempt_key(ip, account);
+        self.failed_attempts.remove(&key);
     }
 
     #[allow(dead_code)]
@@ -285,7 +380,10 @@ impl SecurityManager {
 
     pub fn unblock_ip(&mut self, ip: &str) {
         self.blocked_ips.remove(ip);
-        self.failed_attempts.remove(ip);
+        let prefix = format!("{}|", ip);
+        self.failed_attempts
+            .retain(|k, _| k != ip && !k.starts_with(&prefix));
+        self.ip_failed_attempts.remove(ip);
         self.registration_times.remove(ip);
         self.log("info", ip, "unblock_ip", "Device IP unblocked by laptop host");
     }

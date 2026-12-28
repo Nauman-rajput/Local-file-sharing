@@ -70,6 +70,128 @@ const STATIC_ALLOWED_FILES: &[&str] = &[
 ];
 
 const HOST_DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024; // Keep at least 512 MB free on host disk
+const MAX_ACTIVE_UPLOADS_GLOBAL: usize = 64;
+const MAX_ACTIVE_UPLOADS_PER_DEVICE: usize = 16;
+const MAX_RESERVED_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB across active uploads
+const MAX_UPLOAD_CHUNK_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per chunk request
+const DEFAULT_UPLOAD_IDLE_SECS: u64 = 1800; // 30 minutes
+const DISK_CHECK_INTERVAL_BYTES: u64 = 16 * 1024 * 1024; // Recheck free disk every 16 MiB on direct stream
+
+#[derive(Debug, Default)]
+pub(crate) struct ActiveUploadTracker {
+    pub(crate) global_count: usize,
+    pub(crate) per_device: HashMap<String, usize>,
+    pub(crate) reserved_bytes: u64,
+}
+
+impl ActiveUploadTracker {
+    pub(crate) fn try_reserve(&mut self, device_id: &str, reserve_bytes: u64) -> Result<(), (StatusCode, &'static str)> {
+        if self.global_count >= MAX_ACTIVE_UPLOADS_GLOBAL {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server is busy: maximum concurrent uploads reached. Try again shortly.",
+            ));
+        }
+        let dev_key = device_id.trim().to_uppercase();
+        let dev_cur = self.per_device.get(&dev_key).copied().unwrap_or(0);
+        if dev_cur >= MAX_ACTIVE_UPLOADS_PER_DEVICE {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many concurrent uploads from this device. Wait for one to finish.",
+            ));
+        }
+        let next_reserved = self.reserved_bytes.saturating_add(reserve_bytes);
+        if reserve_bytes > 0 && next_reserved > MAX_RESERVED_UPLOAD_BYTES {
+            return Err((
+                StatusCode::INSUFFICIENT_STORAGE,
+                "Total reserved upload capacity exceeded. Wait for active uploads to finish.",
+            ));
+        }
+        self.global_count += 1;
+        *self.per_device.entry(dev_key).or_insert(0) += 1;
+        self.reserved_bytes = next_reserved;
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, device_id: &str, reserve_bytes: u64) {
+        self.global_count = self.global_count.saturating_sub(1);
+        let dev_key = device_id.trim().to_uppercase();
+        if let Some(cnt) = self.per_device.get_mut(&dev_key) {
+            if *cnt <= 1 {
+                self.per_device.remove(&dev_key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        self.reserved_bytes = self.reserved_bytes.saturating_sub(reserve_bytes);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Metrics {
+    pub(crate) uploads_completed: AtomicU64,
+    pub(crate) uploads_failed: AtomicU64,
+    pub(crate) persistence_errors: AtomicU64,
+    pub(crate) auth_failures: AtomicU64,
+}
+
+fn log_event(level: &str, event: &str, detail: &str) {
+    eprintln!(
+        "{}",
+        json!({
+            "ts": now_ms(),
+            "level": level,
+            "event": event,
+            "detail": detail,
+        })
+    );
+}
+
+struct DirectUploadGuard {
+    tracker: Arc<RwLock<ActiveUploadTracker>>,
+    device_id: String,
+    temp_path: PathBuf,
+    finished: bool,
+}
+
+impl Drop for DirectUploadGuard {
+    fn drop(&mut self) {
+        self.tracker.write().unwrap().release(&self.device_id, 0);
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+fn cleanup_orphaned_part_files(roots: &[PathBuf]) -> usize {
+    fn walk(dir: &Path, removed: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                walk(&p, removed);
+            } else if ft.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("ldpart")
+                && std::fs::remove_file(&p).is_ok()
+            {
+                *removed += 1;
+            }
+        }
+    }
+    let mut removed = 0usize;
+    for root in roots {
+        walk(root, &mut removed);
+    }
+    removed
+}
 
 const CATEGORY_FOLDERS: &[&str] = &[
     "Images",
@@ -103,6 +225,8 @@ pub(crate) struct AppState {
     pub(crate) devices: Arc<RwLock<HashMap<u64, ConnectedDevice>>>,
     pub(crate) next_client_id: Arc<AtomicU64>,
     pub(crate) chunked_uploads: Arc<RwLock<HashMap<String, Arc<ChunkedSession>>>>,
+    pub(crate) upload_tracker: Arc<RwLock<ActiveUploadTracker>>,
+    pub(crate) metrics: Arc<Metrics>,
     pub(crate) stats_cache: Arc<RwLock<Option<(Instant, StorageSummary)>>>,
 }
 
@@ -1894,17 +2018,23 @@ pub(crate) fn get_device_stats(state: &AppState) -> Value {
     json!({ "count": count, "devices": list })
 }
 
-fn save_notes_async(state: &AppState) {
+async fn save_notes_durable(state: &AppState, snapshot: Vec<NoteItem>) -> Result<(), String> {
     let path = state.notes_file.clone();
-    let notes_snapshot = state.notes.read().unwrap().clone();
-    tokio::spawn(async move {
-        if let Ok(data) = serde_json::to_string_pretty(&notes_snapshot) {
-            let _ = tokio::task::spawn_blocking(move || {
-                devices::atomic_write(&path, data.as_bytes())
-            })
-            .await;
+    let data = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| format!("Failed to serialize notes: {}", e))?;
+    match tokio::task::spawn_blocking(move || devices::atomic_write(&path, data.as_bytes())).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            state.metrics.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            log_event("error", "notes_persist_failed", &e.to_string());
+            Err(format!("Failed to save notes: {}", e))
         }
-    });
+        Err(e) => {
+            state.metrics.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            log_event("error", "notes_persist_join_failed", &e.to_string());
+            Err(format!("Failed to save notes: {}", e))
+        }
+    }
 }
 
 pub(crate) fn json_err(status: StatusCode, msg: &str) -> Response {
@@ -2333,7 +2463,6 @@ async fn api_auth_register(
     });
     let mut resp = Json(json!({
         "ok": true,
-        "token": token,
         "device": dev_json,
         "approvalRequired": approval_required,
     }))
@@ -2359,6 +2488,7 @@ async fn api_auth_login(
     let ip = client_ip_str(&addr);
     let is_local = is_admin_request(&state, &addr, &headers);
     let password = body.password.unwrap_or_default();
+    let acct_key = body.device_id.as_deref().unwrap_or("_").trim().to_uppercase();
 
     {
         let mut sec = state.security.write().unwrap();
@@ -2366,24 +2496,12 @@ async fn api_auth_login(
             return json_err(StatusCode::FORBIDDEN, "This device is blocked by laptop host");
         }
         if !is_local {
-            if let Some(secs) = sec.lockout_remaining_secs(&ip) {
+            if let Some(secs) = sec.lockout_remaining_secs_for(&ip, &acct_key) {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(json!({
                         "error": format!("Too many failed attempts. Try again in {} seconds.", secs),
                         "lockoutSeconds": secs
-                    })),
-                )
-                    .into_response();
-            }
-            if let Some(wait) = sec.check_and_record_registration(&ip) {
-                drop(sec);
-                broadcast(&state, "security", json!({ "audit": true }));
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({
-                        "error": format!("Too many device registrations from this IP. Try again in {} seconds.", wait),
-                        "retryAfter": wait
                     })),
                 )
                     .into_response();
@@ -2412,6 +2530,7 @@ async fn api_auth_login(
 
             let approval_required = {
                 let mut sec = state.security.write().unwrap();
+                sec.clear_failed_attempts_for(&ip, &acct_key);
                 let needs_approval =
                     !is_local && sec.policy.require_approval && !sec.approved_ips.contains(&ip);
                 if needs_approval {
@@ -2438,7 +2557,6 @@ async fn api_auth_login(
             });
             let mut resp = Json(json!({
                 "ok": true,
-                "token": token,
                 "device": dev_json,
                 "approvalRequired": approval_required,
             }))
@@ -2459,7 +2577,16 @@ async fn api_auth_login(
             if is_local {
                 return json_err(StatusCode::UNAUTHORIZED, "Invalid Device ID or password");
             }
-            let (attempts, locked_secs) = state.security.write().unwrap().record_failed_attempt(&ip);
+            state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            let (attempts, locked_secs) = state
+                .security
+                .write()
+                .unwrap()
+                .record_failed_attempt_for(&ip, &acct_key);
+            let delay_ms = security::progressive_delay_ms(attempts);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
             broadcast(&state, "security", json!({ "audit": true }));
             if let Some(secs) = locked_secs {
                 (
@@ -4913,8 +5040,13 @@ async fn api_upload_direct(
         }
     }
 
+    if let Err((status, msg)) = state.upload_tracker.write().unwrap().try_reserve(&caller.id, 0) {
+        return json_err(status, msg);
+    }
+
     if let Some(parent) = target_raw.parent() {
         if fs::create_dir_all(parent).await.is_err() {
+            state.upload_tracker.write().unwrap().release(&caller.id, 0);
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
         }
     }
@@ -4925,28 +5057,50 @@ async fn api_upload_direct(
         final_path.to_string_lossy(),
         random_hex(4)
     ));
+    let mut upload_guard = DirectUploadGuard {
+        tracker: state.upload_tracker.clone(),
+        device_id: caller.id.clone(),
+        temp_path: temp_path.clone(),
+        finished: false,
+    };
 
     let file = match fs::File::create(&temp_path).await {
         Ok(f) => f,
-        Err(_) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed"),
+        Err(_) => {
+            state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
+        }
     };
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
+    let mut bytes_since_disk_check: u64 = 0;
 
     while let Some(chunk_res) = stream.next().await {
         match chunk_res {
             Ok(chunk) => {
+                let len = chunk.len() as u64;
+                if !caller.is_local {
+                    bytes_since_disk_check = bytes_since_disk_check.saturating_add(len);
+                    if bytes_since_disk_check >= DISK_CHECK_INTERVAL_BYTES {
+                        bytes_since_disk_check = 0;
+                        if let Err(resp) = check_host_disk_reserve(&sec_root, len) {
+                            drop(writer);
+                            state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
+                            return resp;
+                        }
+                    }
+                }
                 if writer.write_all(&chunk).await.is_err() {
                     drop(writer);
-                    let _ = fs::remove_file(&temp_path).await;
+                    state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
                     return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
                 }
-                written += chunk.len() as u64;
+                written += len;
             }
             Err(_) => {
                 drop(writer);
-                let _ = fs::remove_file(&temp_path).await;
+                state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
                 return json_err(StatusCode::BAD_REQUEST, "Invalid upload stream");
             }
         }
@@ -4954,16 +5108,19 @@ async fn api_upload_direct(
 
     if writer.flush().await.is_err() {
         drop(writer);
-        let _ = fs::remove_file(&temp_path).await;
+        state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
     }
     drop(writer);
 
     let unique_final = get_unique_path_sync(&final_path);
     if fs::rename(&temp_path, &unique_final).await.is_err() {
-        let _ = fs::remove_file(&temp_path).await;
+        state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not finalize upload");
     }
+    upload_guard.finished = true;
+    drop(upload_guard);
+    state.metrics.uploads_completed.fetch_add(1, Ordering::Relaxed);
 
     invalidate_stats(&state);
     let rel_inside = unique_final
@@ -4978,7 +5135,7 @@ async fn api_upload_direct(
         .unwrap_or("file")
         .to_string();
 
-    let ex_log = state.exchange.write().unwrap().record_upload(
+    let ex_log = match state.exchange.write().unwrap().record_upload(
         &rel_out,
         &final_name,
         written,
@@ -4989,7 +5146,14 @@ async fn api_upload_direct(
         &to_id,
         &to_name,
         &owner_id,
-    );
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            state.metrics.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            log_event("error", "exchange_persist_failed", &e);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    };
 
     state.security.write().unwrap().log(
         "info",
@@ -5089,9 +5253,22 @@ async fn api_upload_init(
             return resp;
         }
     }
+    if let Err((status, msg)) = state
+        .upload_tracker
+        .write()
+        .unwrap()
+        .try_reserve(&caller.id, total_size)
+    {
+        return json_err(status, msg);
+    }
 
     if let Some(parent) = target_raw.parent() {
         if fs::create_dir_all(parent).await.is_err() {
+            state
+                .upload_tracker
+                .write()
+                .unwrap()
+                .release(&caller.id, total_size);
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
         }
     }
@@ -5113,7 +5290,11 @@ async fn api_upload_init(
             .truncate(true)
             .open(&tp)?;
         if total_size > 0 {
-            let _ = f.set_len(total_size);
+            if let Err(e) = f.set_len(total_size) {
+                drop(f);
+                let _ = std::fs::remove_file(&tp);
+                return Err(e);
+            }
         }
         Ok(f)
     })
@@ -5121,7 +5302,19 @@ async fn api_upload_init(
 
     let file = match file_res {
         Ok(Ok(f)) => f,
-        _ => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed"),
+        _ => {
+            let _ = fs::remove_file(&temp_path).await;
+            state
+                .upload_tracker
+                .write()
+                .unwrap()
+                .release(&caller.id, total_size);
+            state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Upload write failed (could not allocate temp file)",
+            );
+        }
     };
 
     let final_name = final_path
@@ -5232,6 +5425,19 @@ async fn api_upload_chunk(
     }
     *session.last_active.write().unwrap() = Instant::now();
 
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if len > MAX_UPLOAD_CHUNK_BYTES {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Chunk exceeds maximum allowed chunk size (64 MiB)",
+            );
+        }
+    }
+
     let mut stream = body.into_data_stream();
     let mut write_pos = q.offset;
     let mut total_chunk_bytes: u64 = 0;
@@ -5242,6 +5448,12 @@ async fn api_upload_chunk(
             Ok(b) => b,
             Err(e) => return json_err(StatusCode::BAD_REQUEST, &e.to_string()),
         };
+        if total_chunk_bytes.saturating_add(piece.len() as u64) > MAX_UPLOAD_CHUNK_BYTES {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Chunk exceeds maximum allowed chunk size (64 MiB)",
+            );
+        }
         let next_end = match q
             .offset
             .checked_add(total_chunk_bytes)
@@ -5357,10 +5569,17 @@ async fn api_upload_complete(
     drop(session);
 
     let unique_final = get_unique_path_sync(&final_path);
+    state
+        .upload_tracker
+        .write()
+        .unwrap()
+        .release(&from_id, total_size);
     if fs::rename(&temp_path, &unique_final).await.is_err() {
         let _ = fs::remove_file(&temp_path).await;
+        state.metrics.uploads_failed.fetch_add(1, Ordering::Relaxed);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not finalize upload");
     }
+    state.metrics.uploads_completed.fetch_add(1, Ordering::Relaxed);
 
     invalidate_stats(&state);
     let rel_inside = unique_final
@@ -5375,7 +5594,7 @@ async fn api_upload_complete(
         .unwrap_or("file")
         .to_string();
 
-    let ex_log = state.exchange.write().unwrap().record_upload(
+    let ex_log = match state.exchange.write().unwrap().record_upload(
         &rel_out,
         &final_name,
         total_size,
@@ -5386,7 +5605,14 @@ async fn api_upload_complete(
         &to_id,
         &to_name,
         &owner_id,
-    );
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            state.metrics.persistence_errors.fetch_add(1, Ordering::Relaxed);
+            log_event("error", "exchange_persist_failed", &e);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    };
 
     state.security.write().unwrap().log(
         "info",
@@ -5458,6 +5684,11 @@ async fn api_upload_abort(
         .unwrap()
         .remove(&body.upload_id);
     if let Some(session) = removed {
+        state
+            .upload_tracker
+            .write()
+            .unwrap()
+            .release(&session.from_id, session.total_size);
         let temp_path = session.temp_path.clone();
         drop(session);
         let _ = fs::remove_file(&temp_path).await;
@@ -5888,11 +6119,16 @@ async fn api_rename(
     } else {
         format!("{}/{}", sec_prefix, new_rel_inside)
     };
-    state
+    if let Err(e) = state
         .exchange
         .write()
         .unwrap()
-        .rename_path(&old_rel, &new_rel);
+        .rename_path(&old_rel, &new_rel)
+    {
+        state.metrics.persistence_errors.fetch_add(1, Ordering::Relaxed);
+        log_event("error", "rename_meta_persist_failed", &e);
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
     invalidate_stats(&state);
     state.security.write().unwrap().log(
         "info",
@@ -5959,7 +6195,10 @@ async fn api_delete(
     if !deleted_rels.is_empty() {
         let mut ex = state.exchange.write().unwrap();
         for rel in deleted_rels {
-            ex.delete_path(&rel);
+            if let Err(e) = ex.delete_path(&rel) {
+                state.metrics.persistence_errors.fetch_add(1, Ordering::Relaxed);
+                log_event("error", "delete_meta_persist_failed", &e);
+            }
         }
     }
     invalidate_stats(&state);
@@ -6014,14 +6253,19 @@ async fn api_add_note(
         sender: format!("{} ({})", caller.name, caller.id),
         created_at: now_ms(),
     };
-    {
+    let (prev_notes, snapshot) = {
         let mut notes = state.notes.write().unwrap();
+        let prev = notes.clone();
         notes.insert(0, note.clone());
         if notes.len() > 100 {
             notes.truncate(100);
         }
+        (prev, notes.clone())
+    };
+    if let Err(e) = save_notes_durable(&state, snapshot).await {
+        *state.notes.write().unwrap() = prev_notes;
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
-    save_notes_async(&state);
     broadcast(&state, "notes", json!({ "action": "add", "note": note }));
     Json(json!({ "ok": true, "note": note })).into_response()
 }
@@ -6038,11 +6282,16 @@ async fn api_delete_note(
     if let Err(resp) = enforce_lan_delete(&state, &addr, &headers) {
         return resp;
     }
-    {
+    let (prev_notes, snapshot) = {
         let mut notes = state.notes.write().unwrap();
+        let prev = notes.clone();
         notes.retain(|n| n.id != id);
+        (prev, notes.clone())
+    };
+    if let Err(e) = save_notes_durable(&state, snapshot).await {
+        *state.notes.write().unwrap() = prev_notes;
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
-    save_notes_async(&state);
     broadcast(&state, "notes", json!({ "action": "delete", "id": id }));
     Json(json!({ "ok": true })).into_response()
 }
@@ -6154,6 +6403,27 @@ async fn main() {
         })
         .unwrap_or_default();
 
+    let cleaned_parts = cleanup_orphaned_part_files(&[
+        received_dir.clone(),
+        shared_dir.clone(),
+        personal_dir.clone(),
+        devices_dir.clone(),
+    ]);
+    if cleaned_parts > 0 {
+        log_event(
+            "info",
+            "startup_orphan_cleanup",
+            &format!("Removed {} orphaned .ldpart file(s)", cleaned_parts),
+        );
+    }
+
+    let upload_idle_secs: u64 = std::env::var("LOCALDROP_UPLOAD_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&v| v >= 30)
+        .unwrap_or(DEFAULT_UPLOAD_IDLE_SECS);
+    let upload_idle_timeout = Duration::from_secs(upload_idle_secs);
+
     let state = AppState {
         received_dir: received_dir.clone(),
         shared_dir: shared_dir.clone(),
@@ -6174,30 +6444,51 @@ async fn main() {
         devices: Arc::new(RwLock::new(HashMap::new())),
         next_client_id: Arc::new(AtomicU64::new(1)),
         chunked_uploads: Arc::new(RwLock::new(HashMap::new())),
+        upload_tracker: Arc::new(RwLock::new(ActiveUploadTracker::default())),
+        metrics: Arc::new(Metrics::default()),
         stats_cache: Arc::new(RwLock::new(None)),
     };
 
-    // Background janitor for abandoned chunked uploads
+    // Supervised background janitor for abandoned chunked uploads
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let cleanup_map = state.chunked_uploads.clone();
-    tokio::spawn(async move {
+    let cleanup_tracker = state.upload_tracker.clone();
+    let janitor_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
-            interval.tick().await;
-            let mut expired = Vec::new();
-            {
-                let mut map = cleanup_map.write().unwrap();
-                map.retain(|_, sess| {
-                    let idle = sess.last_active.read().unwrap().elapsed();
-                    if idle > Duration::from_secs(1800) {
-                        expired.push(sess.temp_path.clone());
-                        false
-                    } else {
-                        true
+            tokio::select! {
+                _ = interval.tick() => {
+                    let mut expired: Vec<(PathBuf, String, u64)> = Vec::new();
+                    {
+                        let mut map = cleanup_map.write().unwrap();
+                        map.retain(|_, sess| {
+                            let idle = sess.last_active.read().unwrap().elapsed();
+                            if idle > upload_idle_timeout {
+                                expired.push((sess.temp_path.clone(), sess.from_id.clone(), sess.total_size));
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
-                });
-            }
-            for p in expired {
-                let _ = fs::remove_file(p).await;
+                    for (p, dev_id, sz) in expired {
+                        cleanup_tracker.write().unwrap().release(&dev_id, sz);
+                        let _ = fs::remove_file(p).await;
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    let remaining: Vec<(PathBuf, String, u64)> = {
+                        let mut map = cleanup_map.write().unwrap();
+                        map.drain()
+                            .map(|(_, sess)| (sess.temp_path.clone(), sess.from_id.clone(), sess.total_size))
+                            .collect()
+                    };
+                    for (p, dev_id, sz) in remaining {
+                        cleanup_tracker.write().unwrap().release(&dev_id, sz);
+                        let _ = fs::remove_file(p).await;
+                    }
+                    break;
+                }
             }
         }
     });
@@ -6307,8 +6598,16 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        log_event("info", "shutdown", "Graceful shutdown initiated");
+        let _ = shutdown_tx.send(true);
+    })
     .await
     .expect("Server error");
+
+    let _ = janitor_handle.await;
+    log_event("info", "shutdown_complete", "All supervised tasks stopped");
 }
 
 #[cfg(test)]
@@ -6352,6 +6651,8 @@ mod security_tests {
             devices: Arc::new(RwLock::new(HashMap::new())),
             next_client_id: Arc::new(AtomicU64::new(1)),
             chunked_uploads: Arc::new(RwLock::new(HashMap::new())),
+            upload_tracker: Arc::new(RwLock::new(ActiveUploadTracker::default())),
+            metrics: Arc::new(Metrics::default()),
             stats_cache: Arc::new(RwLock::new(None)),
         }
     }
@@ -6962,6 +7263,235 @@ mod security_tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!ghost_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase1_zip32_boundary_validation() {
+        let ok_entry = ZipEntry {
+            abs_path: PathBuf::from("a"),
+            zip_name: "a.bin".to_string(),
+            mtime: SystemTime::now(),
+            size: 1024,
+        };
+        // Empty filename rejected
+        assert!(validate_zip32_limits(&[ZipEntry {
+            zip_name: String::new(),
+            ..ok_entry.clone()
+        }])
+        .is_err());
+        // Filename at exact u16::MAX allowed, u16::MAX + 1 rejected
+        let exact_name = "a".repeat(zip_stream::MAX_ZIP32_FILENAME_BYTES);
+        assert!(validate_zip32_limits(&[ZipEntry {
+            zip_name: exact_name.clone(),
+            size: 0,
+            ..ok_entry.clone()
+        }])
+        .is_ok());
+        let long_name = "a".repeat(zip_stream::MAX_ZIP32_FILENAME_BYTES + 1);
+        assert!(validate_zip32_limits(&[ZipEntry {
+            zip_name: long_name,
+            size: 0,
+            ..ok_entry.clone()
+        }])
+        .is_err());
+        // Header + central directory overhead pushing archive past MAX_ZIP32_BYTES rejected
+        let near_max = ZipEntry {
+            zip_name: "big.bin".to_string(),
+            size: zip_stream::MAX_ZIP32_BYTES - 10,
+            ..ok_entry.clone()
+        };
+        assert!(validate_zip32_limits(&[near_max]).is_err());
+        // Entry count exact limit allowed, +1 rejected
+        let max_entries: Vec<ZipEntry> = (0..zip_stream::MAX_ZIP32_ENTRIES)
+            .map(|_| ZipEntry {
+                size: 0,
+                ..ok_entry.clone()
+            })
+            .collect();
+        assert!(validate_zip32_limits(&max_entries).is_ok());
+        let mut over_entries = max_entries;
+        over_entries.push(ZipEntry {
+            size: 0,
+            ..ok_entry
+        });
+        assert!(validate_zip32_limits(&over_entries).is_err());
+    }
+
+    #[tokio::test]
+    async fn phase1_persistence_failure_propagates_and_rolls_back() {
+        let tmp = temp_test_dir("persist_fail");
+        let state = make_test_state(&tmp);
+        // Point notes_file at an existing directory so atomic_write fails cleanly
+        let notes_dir = tmp.join("notes_is_dir");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        let mut bad_state = state.clone();
+        bad_state.notes_file = notes_dir;
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50001);
+        let resp = api_add_note(
+            State(bad_state.clone()),
+            ConnectInfo(loopback),
+            HeaderMap::new(),
+            Json(NoteReq {
+                text: Some("should fail durably".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(bad_state.notes.read().unwrap().is_empty());
+
+        // ExchangeTracker fails cleanly and rolls back when meta file is a directory
+        let meta_dir = tmp.join("meta_is_dir");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        let mut ex = ExchangeTracker::load(meta_dir, tmp.join("exchanges.json"));
+        assert!(ex
+            .record_upload(
+                "Shared/a.txt",
+                "a.txt",
+                5,
+                "Documents",
+                "upload",
+                "ADMIN",
+                "Admin",
+                "ALL",
+                "All",
+                "ADMIN"
+            )
+            .is_err());
+        assert!(ex.recent_logs(10).is_empty());
+
+        // DeviceManager fails cleanly and rolls back when storage file is a directory
+        let dev_dir = tmp.join("dev_is_dir");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let mut dm = DeviceManager::load(dev_dir, "Host".to_string());
+        assert!(dm.register_device("Rollback Phone", "secret1", "192.168.1.9").is_err());
+        assert!(dm.list_registered().iter().all(|d| d.id == ADMIN_ID));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase1_cookie_only_auth_and_login_rate_limit_decoupled() {
+        let tmp = temp_test_dir("cookie_auth");
+        let state = make_test_state(&tmp);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77)), 50010);
+
+        let reg_resp = api_auth_register(
+            State(state.clone()),
+            ConnectInfo(remote),
+            HeaderMap::new(),
+            Json(RegisterReq {
+                name: Some("Phone A".to_string()),
+                password: Some("pass1234".to_string()),
+                join_pin: None,
+            }),
+        )
+        .await;
+        assert_eq!(reg_resp.status(), StatusCode::OK);
+        let set_cookie = reg_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("ld_token="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let reg_bytes = axum::body::to_bytes(reg_resp.into_body(), 65536).await.unwrap();
+        let reg_json: Value = serde_json::from_slice(&reg_bytes).unwrap();
+        assert!(reg_json.get("token").is_none(), "register must not expose token in JSON");
+        let dev_id = reg_json["device"]["id"].as_str().unwrap().to_string();
+
+        // Repeated logins must NOT trigger registration rate limit
+        for _ in 0..8 {
+            let login_resp = api_auth_login(
+                State(state.clone()),
+                ConnectInfo(remote),
+                HeaderMap::new(),
+                Json(LoginReq {
+                    device_id: Some(dev_id.clone()),
+                    password: Some("pass1234".to_string()),
+                }),
+            )
+            .await;
+            assert_eq!(login_resp.status(), StatusCode::OK);
+            let login_bytes = axum::body::to_bytes(login_resp.into_body(), 65536).await.unwrap();
+            let login_json: Value = serde_json::from_slice(&login_bytes).unwrap();
+            assert!(login_json.get("token").is_none(), "login must not expose token in JSON");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase1_combined_ip_and_account_rate_limiting() {
+        let mut sec = SecurityManager::new(None);
+        let ip = "192.168.1.200";
+        // Lock out account A on shared NAT IP
+        for _ in 0..security::MAX_FAILED_ATTEMPTS {
+            sec.record_failed_attempt_for(ip, "LD-1111");
+        }
+        assert!(sec.lockout_remaining_secs_for(ip, "LD-1111").is_some());
+        // Legitimate user B behind the same router is NOT locked out
+        assert!(sec.lockout_remaining_secs_for(ip, "LD-2222").is_none());
+        // IP-wide brute-force spray ceiling still triggers at MAX_IP_FAILED_ATTEMPTS
+        for i in 0..security::MAX_IP_FAILED_ATTEMPTS {
+            sec.record_failed_attempt_for(ip, &format!("LD-9{:03}", i));
+        }
+        assert!(sec.lockout_remaining_secs_for(ip, "LD-3333").is_some());
+    }
+
+    #[test]
+    fn phase1_upload_limits_and_orphan_cleanup() {
+        let tmp = temp_test_dir("upload_limits");
+        let mut tracker = ActiveUploadTracker::default();
+        for _ in 0..MAX_ACTIVE_UPLOADS_PER_DEVICE {
+            assert!(tracker.try_reserve("LD-1001", 1024).is_ok());
+        }
+        assert!(tracker.try_reserve("LD-1001", 1024).is_err());
+        assert!(tracker.try_reserve("LD-1002", 1024).is_ok());
+        tracker.release("LD-1001", 1024);
+        assert!(tracker.try_reserve("LD-1001", 1024).is_ok());
+        assert!(tracker
+            .try_reserve("LD-1003", MAX_RESERVED_UPLOAD_BYTES + 1)
+            .is_err());
+
+        // Orphan .ldpart sweep removes abandoned files while keeping real files
+        let orphan = tmp.join("stale.bin.ldpart");
+        let real = tmp.join("keep.bin");
+        std::fs::write(&orphan, b"partial").unwrap();
+        std::fs::write(&real, b"complete").unwrap();
+        let removed = cleanup_orphaned_part_files(std::slice::from_ref(&tmp));
+        assert_eq!(removed, 1);
+        assert!(!orphan.exists());
+        assert!(real.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase1_http_range_206_and_416() {
+        let tmp = temp_test_dir("range_test");
+        let file = tmp.join("sample.bin");
+        std::fs::write(&file, b"0123456789").unwrap();
+
+        let mut ok_hdrs = HeaderMap::new();
+        ok_hdrs.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
+        let r206 = serve_file_range(&file, &ok_hdrs, false).await;
+        assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r206.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+            "bytes 2-5/10"
+        );
+        let body = axum::body::to_bytes(r206.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"2345");
+
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert(header::RANGE, HeaderValue::from_static("bytes=50-60"));
+        let r416 = serve_file_range(&file, &bad_hdrs, false).await;
+        assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

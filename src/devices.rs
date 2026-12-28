@@ -72,15 +72,31 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     ));
 
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::File::create(&tmp).inspect_err(|e| {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"atomic_write_create\",\"path\":{:?},\"error\":{:?}}}",
+                path.display().to_string(),
+                e.to_string()
+            );
+        })?;
         if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"atomic_write_sync\",\"path\":{:?},\"error\":{:?}}}",
+                path.display().to_string(),
+                e.to_string()
+            );
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
     }
 
     let replace_res = replace_file_atomic(&tmp, path);
-    if replace_res.is_err() {
+    if let Err(ref e) = replace_res {
+        eprintln!(
+            "{{\"level\":\"error\",\"event\":\"atomic_write_replace\",\"path\":{:?},\"error\":{:?}}}",
+            path.display().to_string(),
+            e.to_string()
+        );
         let _ = std::fs::remove_file(&tmp);
     }
     replace_res
@@ -363,12 +379,13 @@ impl DeviceManager {
         }
     }
 
-    fn save(&self) {
+    fn save(&self) -> Result<(), String> {
         let mut list: Vec<&RegisteredDevice> = self.devices.values().collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
-        if let Ok(data) = serde_json::to_string_pretty(&list) {
-            let _ = atomic_write(&self.storage_file, data.as_bytes());
-        }
+        let data = serde_json::to_string_pretty(&list)
+            .map_err(|e| format!("Failed to serialize devices: {}", e))?;
+        atomic_write(&self.storage_file, data.as_bytes())
+            .map_err(|e| format!("Failed to persist devices: {}", e))
     }
 
     fn generate_unique_id(&self) -> String {
@@ -400,6 +417,7 @@ impl DeviceManager {
         &mut self,
         password_hash: Option<String>,
     ) -> Result<RegisteredDevice, String> {
+        let prev = self.devices.get(ADMIN_ID).cloned();
         let entry = self
             .devices
             .entry(ADMIN_ID.to_string())
@@ -417,7 +435,14 @@ impl DeviceManager {
         }
         entry.updated_at = now_ms();
         let cloned = entry.clone();
-        self.save();
+        if let Err(e) = self.save() {
+            if let Some(old) = prev {
+                self.devices.insert(ADMIN_ID.to_string(), old);
+            } else {
+                self.devices.remove(ADMIN_ID);
+            }
+            return Err(e);
+        }
         Ok(cloned)
     }
 
@@ -460,6 +485,7 @@ impl DeviceManager {
             }
         }
 
+        let prev = self.devices.get(&key).cloned().ok_or("Device not found")?;
         let entry = self.devices.get_mut(&key).ok_or("Device not found")?;
         if let Some(n) = name {
             entry.name = n.trim().to_string();
@@ -472,7 +498,10 @@ impl DeviceManager {
         }
         entry.updated_at = now_ms();
         let cloned = entry.clone();
-        self.save();
+        if let Err(e) = self.save() {
+            self.devices.insert(key, prev);
+            return Err(e);
+        }
         Ok(cloned)
     }
 
@@ -483,11 +512,15 @@ impl DeviceManager {
         password_hash: String,
     ) -> Result<(), String> {
         let key = device_id.trim().to_uppercase();
+        let prev = self.devices.get(&key).cloned().ok_or("Device not found")?;
         let entry = self.devices.get_mut(&key).ok_or("Device not found")?;
         entry.password_salt.clear();
         entry.password_hash = password_hash;
         entry.updated_at = now_ms();
-        self.save();
+        if let Err(e) = self.save() {
+            self.devices.insert(key, prev);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -534,6 +567,7 @@ impl DeviceManager {
         patch: SettingsPatch,
     ) -> Result<UserSettings, String> {
         let key = device_id.trim().to_uppercase();
+        let prev = self.devices.get(&key).cloned().ok_or("Device not found")?;
         let entry = self.devices.get_mut(&key).ok_or("Device not found")?;
         if let Some(v) = patch.view_mode {
             if v == "grid" || v == "list" {
@@ -551,16 +585,23 @@ impl DeviceManager {
         }
         entry.updated_at = now_ms();
         let settings = entry.settings.clone();
-        self.save();
+        if let Err(e) = self.save() {
+            self.devices.insert(key, prev);
+            return Err(e);
+        }
         Ok(settings)
     }
 
     pub fn set_avatar_ext(&mut self, device_id: &str, ext: &str) -> Result<(), String> {
         let key = device_id.trim().to_uppercase();
+        let prev = self.devices.get(&key).cloned().ok_or("Device not found")?;
         let entry = self.devices.get_mut(&key).ok_or("Device not found")?;
         entry.avatar_ext = ext.trim().to_lowercase();
         entry.updated_at = now_ms();
-        self.save();
+        if let Err(e) = self.save() {
+            self.devices.insert(key, prev);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -591,8 +632,11 @@ impl DeviceManager {
         dev.password_salt.clear();
         dev.password_hash = password_hash;
         dev.last_ip = ip.to_string();
-        self.devices.insert(id, dev.clone());
-        self.save();
+        self.devices.insert(id.clone(), dev.clone());
+        if let Err(e) = self.save() {
+            self.devices.remove(&id);
+            return Err(e);
+        }
         Ok(dev)
     }
 
@@ -672,8 +716,13 @@ impl DeviceManager {
         let key = device_id.trim().to_uppercase();
         if let Some(dev) = self.devices.get_mut(&key) {
             if dev.last_ip != ip {
+                let prev = dev.last_ip.clone();
                 dev.last_ip = ip.to_string();
-                self.save();
+                if self.save().is_err() {
+                    if let Some(d) = self.devices.get_mut(&key) {
+                        d.last_ip = prev;
+                    }
+                }
             }
         }
     }
@@ -803,6 +852,10 @@ impl DeviceManager {
             .devices
             .remove(&key)
             .ok_or_else(|| "User does not exist".to_string())?;
+        if let Err(e) = self.save() {
+            self.devices.insert(key, removed);
+            return Err(e);
+        }
         self.sessions.retain(|_, s| s.device_id != key);
         for s in self.sessions.values_mut() {
             s.unlocked_vaults.remove(&key);
@@ -813,7 +866,6 @@ impl DeviceManager {
             .retain(|(from, target), _| from != &key && target != &key);
         self.all_storage_granted.remove(&key);
         self.all_storage_pending.remove(&key);
-        self.save();
         Ok(removed)
     }
 

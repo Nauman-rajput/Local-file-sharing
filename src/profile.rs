@@ -397,7 +397,9 @@ async fn api_profile_avatar_delete(
         Err(resp) => return resp,
     };
     remove_avatar_files(&state, &caller.id);
-    let _ = state.device_mgr.write().unwrap().set_avatar_ext(&caller.id, "");
+    if let Err(e) = state.device_mgr.write().unwrap().set_avatar_ext(&caller.id, "") {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
     broadcast(&state, "profile", json!({ "action": "avatar", "id": caller.id }));
     Json(json!({ "ok": true })).into_response()
 }

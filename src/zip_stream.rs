@@ -10,6 +10,12 @@ use tokio::sync::mpsc;
 
 pub const MAX_ZIP32_BYTES: u64 = 4_000_000_000;
 pub const MAX_ZIP32_ENTRIES: usize = 65_000;
+pub const MAX_ZIP32_FILENAME_BYTES: usize = u16::MAX as usize;
+pub const MAX_ZIP32_OFFSET: u64 = u32::MAX as u64;
+const LOCAL_FILE_HEADER_BASE: u64 = 30;
+const DATA_DESCRIPTOR_BYTES: u64 = 16;
+const CENTRAL_DIR_HEADER_BASE: u64 = 46;
+const END_OF_CENTRAL_DIR_BYTES: u64 = 22;
 
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
@@ -20,6 +26,8 @@ pub struct ZipEntry {
 }
 
 /// Validates ZIP32 archive limits before streaming so oversized archives fail fast with HTTP 413.
+/// Checks entry count, filename UTF-8 byte lengths, individual file size, running local header
+/// offsets, central directory size, and total archive byte count including all ZIP32 framing overhead.
 pub fn validate_zip32_limits(entries: &[ZipEntry]) -> Result<u64, String> {
     if entries.len() > MAX_ZIP32_ENTRIES {
         return Err(format!(
@@ -28,23 +36,84 @@ pub fn validate_zip32_limits(entries: &[ZipEntry]) -> Result<u64, String> {
             entries.len()
         ));
     }
-    let mut total: u64 = 0;
+    let mut payload_total: u64 = 0;
+    let mut running_offset: u64 = 0;
+    let mut cd_size: u64 = 0;
+
     for entry in entries {
-        if entry.size > MAX_ZIP32_BYTES {
+        let normalized_name = entry.zip_name.replace('\\', "/");
+        let name_bytes_len = normalized_name.len();
+        if name_bytes_len == 0 {
+            return Err("Archive entry has an empty filename.".to_string());
+        }
+        if name_bytes_len > MAX_ZIP32_FILENAME_BYTES {
+            return Err(format!(
+                "Filename exceeds ZIP32 limit of {} UTF-8 bytes.",
+                MAX_ZIP32_FILENAME_BYTES
+            ));
+        }
+        if entry.size > MAX_ZIP32_OFFSET || entry.size > MAX_ZIP32_BYTES {
             return Err(format!(
                 "File '{}' exceeds the 4 GB ZIP32 archive limit. Download it directly instead.",
                 entry.zip_name
             ));
         }
-        total = total.saturating_add(entry.size);
-        if total > MAX_ZIP32_BYTES {
+        if running_offset > MAX_ZIP32_OFFSET {
             return Err(
-                "Selected files exceed the 4 GB ZIP32 archive limit. Download smaller batches or individual files."
+                "Selected files exceed the 4 GB ZIP32 offset limit. Download smaller batches or individual files."
                     .to_string(),
             );
         }
+
+        payload_total = payload_total
+            .checked_add(entry.size)
+            .ok_or_else(|| "Selected files exceed the 4 GB ZIP32 archive limit.".to_string())?;
+
+        let entry_frame = LOCAL_FILE_HEADER_BASE
+            .checked_add(name_bytes_len as u64)
+            .and_then(|v| v.checked_add(entry.size))
+            .and_then(|v| v.checked_add(DATA_DESCRIPTOR_BYTES))
+            .ok_or_else(|| "Selected files exceed the 4 GB ZIP32 archive limit.".to_string())?;
+
+        running_offset = running_offset
+            .checked_add(entry_frame)
+            .ok_or_else(|| "Selected files exceed the 4 GB ZIP32 archive limit.".to_string())?;
+
+        if running_offset > MAX_ZIP32_OFFSET {
+            return Err(
+                "Selected files (including ZIP32 headers) exceed the 4 GB ZIP32 limit. Download smaller batches."
+                    .to_string(),
+            );
+        }
+
+        let cd_rec = CENTRAL_DIR_HEADER_BASE
+            .checked_add(name_bytes_len as u64)
+            .ok_or_else(|| "Archive central directory exceeds ZIP32 limit.".to_string())?;
+        cd_size = cd_size
+            .checked_add(cd_rec)
+            .ok_or_else(|| "Archive central directory exceeds ZIP32 limit.".to_string())?;
     }
-    Ok(total)
+
+    if running_offset > MAX_ZIP32_OFFSET || cd_size > MAX_ZIP32_OFFSET {
+        return Err(
+            "Archive central directory exceeds ZIP32 32-bit limits. Download smaller batches."
+                .to_string(),
+        );
+    }
+
+    let total_archive_bytes = running_offset
+        .checked_add(cd_size)
+        .and_then(|v| v.checked_add(END_OF_CENTRAL_DIR_BYTES))
+        .ok_or_else(|| "Selected files exceed the 4 GB ZIP32 archive limit.".to_string())?;
+
+    if total_archive_bytes > MAX_ZIP32_BYTES || total_archive_bytes > MAX_ZIP32_OFFSET {
+        return Err(
+            "Selected files (including ZIP32 headers and central directory) exceed the 4 GB ZIP32 archive limit. Download smaller batches or individual files."
+                .to_string(),
+        );
+    }
+
+    Ok(payload_total)
 }
 
 fn dos_datetime(mtime: SystemTime) -> (u16, u16) {
@@ -94,6 +163,18 @@ async fn write_zip_entries(
     for entry in entries {
         let name_str = entry.zip_name.replace('\\', "/");
         let name_bytes = name_str.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > MAX_ZIP32_FILENAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ZIP32 filename byte length out of bounds",
+            ));
+        }
+        if offset > MAX_ZIP32_OFFSET {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP32 local header offset overflow",
+            ));
+        }
         let (dos_time, dos_date) = dos_datetime(entry.mtime);
         let local_header_offset = offset;
 
@@ -115,7 +196,10 @@ async fn write_zip_entries(
         lh.extend_from_slice(&0u16.to_le_bytes()); // extra len
         lh.extend_from_slice(name_bytes);
 
-        offset += lh.len() as u64;
+        offset = offset
+            .checked_add(lh.len() as u64)
+            .filter(|&v| v <= MAX_ZIP32_OFFSET)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ZIP32 offset overflow"))?;
         send_bytes(tx, lh).await?;
 
         // Stream file data in 512 KB chunks while computing CRC32
@@ -130,8 +214,24 @@ async fn write_zip_entries(
                 break;
             }
             hasher.update(&buf[..n]);
-            file_size += n as u64;
-            offset += n as u64;
+            file_size = file_size
+                .checked_add(n as u64)
+                .filter(|&v| v <= MAX_ZIP32_BYTES)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "File grew beyond ZIP32 4 GB limit during streaming",
+                    )
+                })?;
+            offset = offset
+                .checked_add(n as u64)
+                .filter(|&v| v <= MAX_ZIP32_BYTES)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Archive grew beyond ZIP32 4 GB limit during streaming",
+                    )
+                })?;
             send_bytes(tx, buf[..n].to_vec()).await?;
         }
 
@@ -143,7 +243,10 @@ async fn write_zip_entries(
         dd.extend_from_slice(&crc.to_le_bytes());
         dd.extend_from_slice(&(file_size as u32).to_le_bytes());
         dd.extend_from_slice(&(file_size as u32).to_le_bytes());
-        offset += 16;
+        offset = offset
+            .checked_add(DATA_DESCRIPTOR_BYTES)
+            .filter(|&v| v <= MAX_ZIP32_OFFSET)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ZIP32 offset overflow"))?;
         send_bytes(tx, dd).await?;
 
         // Central Directory record (46 bytes + filename)

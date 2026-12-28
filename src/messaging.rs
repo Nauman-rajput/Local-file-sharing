@@ -143,12 +143,12 @@ impl MessagingStore {
             messages: kept,
             send_times: HashMap::new(),
         };
-        store.save_contacts();
-        store.rewrite_messages();
+        let _ = store.save_contacts();
+        let _ = store.rewrite_messages();
         store
     }
 
-    fn save_contacts(&self) {
+    fn save_contacts(&self) -> Result<(), String> {
         let pairs: Vec<(&str, &str)> = self
             .contacts
             .iter()
@@ -160,32 +160,35 @@ impl MessagingStore {
             "contacts": pairs,
             "requests": reqs,
         });
-        if let Ok(data) = serde_json::to_string_pretty(&payload) {
-            let _ = atomic_write(&self.contacts_file, data.as_bytes());
-        }
+        let data = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("Failed to serialize contacts: {}", e))?;
+        atomic_write(&self.contacts_file, data.as_bytes())
+            .map_err(|e| format!("Failed to persist contacts: {}", e))
     }
 
-    fn append_message(&self, msg: &Message) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+    fn append_message(&self, msg: &Message) -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.messages_file)
-        {
-            if let Ok(line) = serde_json::to_string(msg) {
-                let _ = writeln!(f, "{}", line);
-            }
-        }
+            .map_err(|e| format!("Failed to open messages log: {}", e))?;
+        let line = serde_json::to_string(msg)
+            .map_err(|e| format!("Failed to serialize message: {}", e))?;
+        writeln!(f, "{}", line).map_err(|e| format!("Failed to append message: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to flush message: {}", e))
     }
 
-    fn rewrite_messages(&self) {
+    fn rewrite_messages(&self) -> Result<(), String> {
         let mut buf = String::new();
         for m in &self.messages {
-            if let Ok(line) = serde_json::to_string(m) {
-                buf.push_str(&line);
-                buf.push('\n');
-            }
+            let line = serde_json::to_string(m)
+                .map_err(|e| format!("Failed to serialize message: {}", e))?;
+            buf.push_str(&line);
+            buf.push('\n');
         }
-        let _ = atomic_write(&self.messages_file, buf.as_bytes());
+        atomic_write(&self.messages_file, buf.as_bytes())
+            .map_err(|e| format!("Failed to persist messages: {}", e))
     }
 
     pub fn is_contact(&self, a: &str, b: &str) -> bool {
@@ -242,21 +245,27 @@ impl MessagingStore {
         from_name: &str,
         to_id: &str,
         auto_accept: bool,
-    ) -> &'static str {
+    ) -> Result<&'static str, String> {
         let from = from_id.trim().to_uppercase();
         let to = to_id.trim().to_uppercase();
         if from == to {
-            return "invalid";
+            return Ok("invalid");
         }
         if self.is_contact(&from, &to) {
-            return "active";
+            return Ok("active");
         }
+        let prev_contacts = self.contacts.clone();
+        let prev_requests = self.requests.clone();
         if to == ADMIN_ID || auto_accept {
             self.contacts.insert(canonical_pair(&from, &to));
             self.requests.remove(&(from.clone(), to.clone()));
             self.requests.remove(&(to, from));
-            self.save_contacts();
-            return "added";
+            if let Err(e) = self.save_contacts() {
+                self.contacts = prev_contacts;
+                self.requests = prev_requests;
+                return Err(e);
+            }
+            return Ok("added");
         }
         self.requests.insert(
             (from.clone(), to.clone()),
@@ -267,59 +276,81 @@ impl MessagingStore {
                 requested_at: now_ms(),
             },
         );
-        self.save_contacts();
-        "pending"
+        if let Err(e) = self.save_contacts() {
+            self.requests = prev_requests;
+            return Err(e);
+        }
+        Ok("pending")
     }
 
     /// Only accepts when `from_id` really has a pending request towards `me`.
     /// Returns whether such a request existed.
-    pub fn respond_contact(&mut self, me: &str, from_id: &str, accept: bool) -> bool {
+    pub fn respond_contact(&mut self, me: &str, from_id: &str, accept: bool) -> Result<bool, String> {
         let me = me.trim().to_uppercase();
         let from = from_id.trim().to_uppercase();
+        let prev_contacts = self.contacts.clone();
+        let prev_requests = self.requests.clone();
         let removed = self.requests.remove(&(from.clone(), me.clone())).is_some();
         if accept && removed {
             self.requests.remove(&(me.clone(), from.clone()));
             self.contacts.insert(canonical_pair(&from, &me));
         }
         if removed {
-            self.save_contacts();
+            if let Err(e) = self.save_contacts() {
+                self.contacts = prev_contacts;
+                self.requests = prev_requests;
+                return Err(e);
+            }
         }
-        removed
+        Ok(removed)
     }
 
-    pub fn remove_contact(&mut self, me: &str, other: &str) -> bool {
+    pub fn remove_contact(&mut self, me: &str, other: &str) -> Result<bool, String> {
         let me = me.trim().to_uppercase();
         let other = other.trim().to_uppercase();
+        let prev_contacts = self.contacts.clone();
+        let prev_requests = self.requests.clone();
         let pair = canonical_pair(&me, &other);
         let existed = self.contacts.remove(&pair);
         let req_removed = self.requests.remove(&(me.clone(), other.clone())).is_some()
             | self.requests.remove(&(other, me)).is_some();
         if existed || req_removed {
-            self.save_contacts();
+            if let Err(e) = self.save_contacts() {
+                self.contacts = prev_contacts;
+                self.requests = prev_requests;
+                return Err(e);
+            }
         }
-        existed
+        Ok(existed)
     }
 
-    /// Rate-limited message create. Errors: "rate".
+    /// Rate-limited message create. Errors: "rate" or "persist".
     pub fn send_message(&mut self, from_id: &str, to_id: &str, text: &str) -> Result<Message, &'static str> {
         let now = Instant::now();
-        let queue = self.send_times.entry(from_id.trim().to_uppercase()).or_default();
+        let key = from_id.trim().to_uppercase();
+        let queue = self.send_times.entry(key.clone()).or_default();
         queue.retain(|t| now.duration_since(*t) < RATE_WINDOW);
         if queue.len() >= RATE_LIMIT {
             return Err("rate");
         }
-        queue.push_back(now);
 
         let msg = Message {
             id: generate_token(8),
-            from_id: from_id.trim().to_uppercase(),
+            from_id: key.clone(),
             to_id: to_id.trim().to_uppercase(),
             text: text.to_string(),
             time: now_ms(),
             is_read: false,
         };
+        if let Err(e) = self.append_message(&msg) {
+            eprintln!(
+                "{{\"level\":\"error\",\"event\":\"message_persist_failed\",\"error\":{:?}}}",
+                e
+            );
+            return Err("persist");
+        }
+        self.send_times.entry(key).or_default().push_back(now);
         self.messages.push(msg.clone());
-        self.append_message(&msg);
         Ok(msg)
     }
 
@@ -350,7 +381,12 @@ impl MessagingStore {
             }
         }
         if changed > 0 {
-            self.rewrite_messages();
+            if let Err(e) = self.rewrite_messages() {
+                eprintln!(
+                    "{{\"level\":\"error\",\"event\":\"mark_read_persist_failed\",\"error\":{:?}}}",
+                    e
+                );
+            }
         }
         changed
     }
@@ -365,12 +401,22 @@ impl MessagingStore {
         self.contacts.retain(|(a, b)| a != &id && b != &id);
         self.requests.retain(|(from, to), _| from != &id && to != &id);
         if self.contacts.len() != prev_c || self.requests.len() != prev_r {
-            self.save_contacts();
+            if let Err(e) = self.save_contacts() {
+                eprintln!(
+                    "{{\"level\":\"error\",\"event\":\"purge_contacts_persist_failed\",\"error\":{:?}}}",
+                    e
+                );
+            }
         }
         let prev_m = self.messages.len();
         self.messages.retain(|m| m.from_id != id && m.to_id != id);
         if self.messages.len() != prev_m {
-            self.rewrite_messages();
+            if let Err(e) = self.rewrite_messages() {
+                eprintln!(
+                    "{{\"level\":\"error\",\"event\":\"purge_messages_persist_failed\",\"error\":{:?}}}",
+                    e
+                );
+            }
         }
     }
 
@@ -564,11 +610,15 @@ async fn api_contacts_request(
         return json_err(StatusCode::NOT_FOUND, "Target device not found");
     }
 
-    let status = state
+    let status = match state
         .messaging
         .write()
         .unwrap()
-        .request_contact(&caller.id, &caller.name, &target, auto_accept);
+        .request_contact(&caller.id, &caller.name, &target, auto_accept)
+    {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
 
     state.security.write().unwrap().log(
         "info",
@@ -603,11 +653,15 @@ async fn api_contacts_respond(
         return json_err(StatusCode::BAD_REQUEST, "fromId is required");
     }
 
-    let existed = state
+    let existed = match state
         .messaging
         .write()
         .unwrap()
-        .respond_contact(&caller.id, &from, body.accept);
+        .respond_contact(&caller.id, &from, body.accept)
+    {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
     if !existed {
         return json_err(StatusCode::NOT_FOUND, "No pending request from this device");
     }
@@ -644,11 +698,14 @@ async fn api_contacts_remove(
     if target == ADMIN_ID || target.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "The Admin contact cannot be removed");
     }
-    state
+    if let Err(e) = state
         .messaging
         .write()
         .unwrap()
-        .remove_contact(&caller.id, &target);
+        .remove_contact(&caller.id, &target)
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
     state.security.write().unwrap().log(
         "info",
         &caller.ip,

@@ -93,17 +93,19 @@ impl ExchangeTracker {
         }
     }
 
-    fn save_meta(&self) {
-        if let Ok(data) = serde_json::to_string_pretty(&self.file_meta) {
-            let _ = crate::devices::atomic_write(&self.meta_file, data.as_bytes());
-        }
+    fn save_meta(&self) -> Result<(), String> {
+        let data = serde_json::to_string_pretty(&self.file_meta)
+            .map_err(|e| format!("Failed to serialize file metadata: {}", e))?;
+        crate::devices::atomic_write(&self.meta_file, data.as_bytes())
+            .map_err(|e| format!("Failed to persist file metadata: {}", e))
     }
 
-    fn save_exchanges(&self) {
+    fn save_exchanges(&self) -> Result<(), String> {
         let list: Vec<&ExchangeLog> = self.exchanges.iter().collect();
-        if let Ok(data) = serde_json::to_string_pretty(&list) {
-            let _ = crate::devices::atomic_write(&self.exchanges_file, data.as_bytes());
-        }
+        let data = serde_json::to_string_pretty(&list)
+            .map_err(|e| format!("Failed to serialize exchange log: {}", e))?;
+        crate::devices::atomic_write(&self.exchanges_file, data.as_bytes())
+            .map_err(|e| format!("Failed to persist exchange log: {}", e))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -119,10 +121,15 @@ impl ExchangeTracker {
         to_id: &str,
         to_name: &str,
         owner_id: &str,
-    ) -> ExchangeLog {
+    ) -> Result<ExchangeLog, String> {
         let key = normalize_path_key(path);
         let now = now_ms();
 
+        let prev_meta = if !key.is_empty() {
+            self.file_meta.get(&key).cloned()
+        } else {
+            None
+        };
         let id_ref = FileIdRef {
             from_id: from_id.to_string(),
             from_name: from_name.to_string(),
@@ -143,29 +150,45 @@ impl ExchangeTracker {
             to_id: to_id.to_string(),
             to_name: to_name.to_string(),
             file_name: file_name.to_string(),
-            path: key,
+            path: key.clone(),
             size,
             category: category.to_string(),
             direction: direction.to_string(),
         };
 
-        if self.exchanges.len() >= MAX_EXCHANGES {
-            self.exchanges.pop_back();
-        }
+        let popped = if self.exchanges.len() >= MAX_EXCHANGES {
+            self.exchanges.pop_back()
+        } else {
+            None
+        };
         self.exchanges.push_front(log.clone());
 
-        self.save_meta();
-        self.save_exchanges();
-        log
+        if let Err(e) = self.save_meta().and_then(|()| self.save_exchanges()) {
+            // Roll back in-memory mutation when durable write fails
+            self.exchanges.pop_front();
+            if let Some(old_tail) = popped {
+                self.exchanges.push_back(old_tail);
+            }
+            if !key.is_empty() {
+                if let Some(prev) = prev_meta {
+                    self.file_meta.insert(key, prev);
+                } else {
+                    self.file_meta.remove(&key);
+                }
+            }
+            return Err(e);
+        }
+        Ok(log)
     }
 
-    pub fn rename_path(&mut self, old_path: &str, new_path: &str) {
+    pub fn rename_path(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
         let old_key = normalize_path_key(old_path);
         let new_key = normalize_path_key(new_path);
         if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
-            return;
+            return Ok(());
         }
 
+        let snapshot = self.file_meta.clone();
         let mut changed = false;
         if let Some(val) = self.file_meta.remove(&old_key) {
             self.file_meta.insert(new_key.clone(), val);
@@ -190,22 +213,31 @@ impl ExchangeTracker {
         }
 
         if changed {
-            self.save_meta();
+            if let Err(e) = self.save_meta() {
+                self.file_meta = snapshot;
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
-    pub fn delete_path(&mut self, path: &str) {
+    pub fn delete_path(&mut self, path: &str) -> Result<(), String> {
         let key = normalize_path_key(path);
         if key.is_empty() {
-            return;
+            return Ok(());
         }
+        let snapshot = self.file_meta.clone();
         let prefix = format!("{}/", key);
         let before = self.file_meta.len();
         self.file_meta
             .retain(|k, _| k != &key && !k.starts_with(&prefix));
         if self.file_meta.len() != before {
-            self.save_meta();
+            if let Err(e) = self.save_meta() {
+                self.file_meta = snapshot;
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
     pub fn get_ref_or_fallback(&self, path: &str) -> FileIdRef {
