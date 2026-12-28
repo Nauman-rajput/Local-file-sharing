@@ -7,6 +7,8 @@ use std::{
 
 pub const MAX_FAILED_ATTEMPTS: u32 = 5;
 pub const LOCKOUT_DURATION: Duration = Duration::from_secs(5 * 60);
+pub const MAX_REGISTRATIONS_PER_WINDOW: usize = 5;
+pub const REGISTRATION_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const MAX_AUDIT_ENTRIES: usize = 60;
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +57,7 @@ pub struct SecurityManager {
     pub blocked_ips: HashSet<String>,
     pub pending_devices: HashMap<String, PendingDevice>, // ip -> pending info
     pub failed_attempts: HashMap<String, FailedAttemptRecord>,
+    pub registration_times: HashMap<String, VecDeque<Instant>>,
     pub audit_log: VecDeque<AuditEvent>,
 }
 
@@ -123,6 +126,7 @@ impl SecurityManager {
             blocked_ips: HashSet::new(),
             pending_devices: HashMap::new(),
             failed_attempts: HashMap::new(),
+            registration_times: HashMap::new(),
             audit_log: VecDeque::with_capacity(MAX_AUDIT_ENTRIES),
         };
 
@@ -250,9 +254,39 @@ impl SecurityManager {
         self.log("danger", ip, "block_ip", "Device IP blocked by laptop host");
     }
 
+    /// Enforces a per-IP registration rate limit (`MAX_REGISTRATIONS_PER_WINDOW` per `REGISTRATION_WINDOW`).
+    /// Returns `Some(retry_after_secs)` when blocked, or `None` after recording this attempt.
+    pub fn check_and_record_registration(&mut self, ip: &str) -> Option<u64> {
+        let now = Instant::now();
+        let queue = self.registration_times.entry(ip.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) >= REGISTRATION_WINDOW {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= MAX_REGISTRATIONS_PER_WINDOW {
+            let wait = queue
+                .front()
+                .map(|&f| REGISTRATION_WINDOW.saturating_sub(now.duration_since(f)).as_secs().max(1))
+                .unwrap_or(REGISTRATION_WINDOW.as_secs());
+            self.log(
+                "warn",
+                ip,
+                "register_rate_limit",
+                &format!("Blocked registration flood (retry in {}s)", wait),
+            );
+            return Some(wait);
+        }
+        queue.push_back(now);
+        None
+    }
+
     pub fn unblock_ip(&mut self, ip: &str) {
         self.blocked_ips.remove(ip);
         self.failed_attempts.remove(ip);
+        self.registration_times.remove(ip);
         self.log("info", ip, "unblock_ip", "Device IP unblocked by laptop host");
     }
 

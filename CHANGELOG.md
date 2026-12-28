@@ -2,6 +2,15 @@
 
 All notable changes to **LocalDrop Rust** are documented in this file.
 
+## [1.0.2] - 2026-12-28
+
+### Security Fixes (Critical / High / Low)
+- **CRITICAL — Blocked Arbitrary File Read & UNC SSRF (`serve_static`):** Replaced raw `public_dir.join(rel)` with a strict static allowlist (`STATIC_ALLOWED_FILES`), rejecting `..`, `\`, `:`, `\0`, Windows drive-letter paths (`C:/...`), and UNC paths (`//...`) with `HTTP 403`, plus `canonicalize()` containment inside `public_dir`.
+- **CRITICAL — Closed CSP Gadget Chain (`harden_file_response_headers`):** Applied JS→`text/plain` MIME rewriting and `Content-Security-Policy: sandbox` (for HTML/SVG/XML) to **every** non-UI HTTP response, not only `/api/files/*`.
+- **HIGH — Stopped `GET /api/files` Directory Creation:** Removed `fs::create_dir_all` from `api_list_files` so read requests can never bypass Read-Only LAN mode.
+- **HIGH — Hid Host Disk Paths & Added Abuse Limits:** `/api/info` returns relative root labels (`Received`, `Shared`, `Personal`, `Devices`) to non-admin clients; added per-IP registration rate limiting (`5` per `10 min` → `HTTP 429`) and a `512 MB` host disk reserve check on LAN uploads (`HTTP 507`).
+- **LOW — Privacy, Category & Error Hardening:** `/api/peers` strips other users' IPs for non-admin clients; SSE scopes `peer` and `storage_perm` events to participants/Admin; `is_protected_category_dir` trims trailing dots/spaces (`Images.`); filesystem `500` responses return generic error messages instead of raw OS errors; embedded `public/logo.ico`; and logout clears cached notifications from `localStorage`.
+
 ## [1.0.1] - 2026-12-27
 
 ### Added

@@ -56,6 +56,20 @@ const EMBED_REDESIGN: &str = include_str!("../public/redesign.css");
 const EMBED_APP: &str = include_str!("../public/app.js");
 const EMBED_LOGO_SVG: &str = include_str!("../public/logo.svg");
 const EMBED_LOGO_PNG: &[u8] = include_bytes!("../public/logo.png");
+const EMBED_LOGO_ICO: &[u8] = include_bytes!("../public/logo.ico");
+
+const STATIC_ALLOWED_FILES: &[&str] = &[
+    "index.html",
+    "error.html",
+    "styles.css",
+    "redesign.css",
+    "app.js",
+    "logo.svg",
+    "logo.png",
+    "logo.ico",
+];
+
+const HOST_DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024; // Keep at least 512 MB free on host disk
 
 const CATEGORY_FOLDERS: &[&str] = &[
     "Images",
@@ -302,9 +316,25 @@ pub(crate) fn host_allowed(host: &str, extra: &[String]) -> bool {
         || extra.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
-/// BUG-05: Hardens `/api/files/*` responses against stored XSS from uploaded HTML/SVG/XML/JS.
+fn is_builtin_ui_asset(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html"
+            | "/error.html"
+            | "/styles.css"
+            | "/redesign.css"
+            | "/app.js"
+            | "/logo.svg"
+            | "/logo.png"
+            | "/logo.ico"
+    )
+}
+
+/// BUG-05 + CSP gadget hardening: Every non-UI HTTP response (including `/api/files/*` and any
+/// future file route) rewrites JavaScript MIME to `text/plain` and applies `CSP: sandbox` to
+/// HTML/SVG/XML so uploaded content can never execute script on the LocalDrop origin.
 pub(crate) fn harden_file_response_headers(path: &str, hdrs: &mut HeaderMap) {
-    if !path.starts_with("/api/files/") {
+    if is_builtin_ui_asset(path) {
         return;
     }
     let media_type = hdrs
@@ -351,7 +381,7 @@ pub(crate) fn filter_sse_event(
     if viewer_is_admin || viewer_all_storage {
         return data.to_string();
     }
-    if !matches!(ev, "files" | "peer_file" | "exchange") {
+    if !matches!(ev, "files" | "peer_file" | "exchange" | "peer" | "storage_perm") {
         return data.to_string();
     }
     let Ok(val) = serde_json::from_str::<Value>(data) else {
@@ -396,6 +426,12 @@ pub(crate) fn filter_sse_event(
         }
         "peer_file" => matches_id("fromId") || matches_id("targetId"),
         "exchange" => matches_id("fromId") || matches_id("toId") || is_shared_path(),
+        "peer" => {
+            matches_id("fromId")
+                || matches_id("targetId")
+                || val.get("all").and_then(|v| v.as_bool()).unwrap_or(false)
+        }
+        "storage_perm" => matches_id("deviceId"),
         _ => true,
     };
 
@@ -1590,8 +1626,25 @@ fn compute_upload_destination(
     ))
 }
 
+fn check_host_disk_reserve(path: &Path, incoming_bytes: u64) -> Result<(), Response> {
+    if let Some(free) = net::get_disk_free_bytes(path) {
+        let needed = incoming_bytes.saturating_add(HOST_DISK_RESERVE_BYTES);
+        if free < needed {
+            return Err(json_err(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "Host disk space reserve reached (at least 512 MB must remain free)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_protected_category_dir(api_rel: &str) -> bool {
-    let parts: Vec<&str> = api_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = api_rel
+        .split('/')
+        .map(|s| s.trim_end_matches(['.', ' ']))
+        .filter(|s| !s.is_empty())
+        .collect();
     match parts.as_slice() {
         ["Received"] | ["Shared"] | ["Personal"] => true,
         ["Received", cat] | ["Shared", cat] | ["Personal", cat] => {
@@ -1933,28 +1986,54 @@ async fn serve_static(
     path: Option<AxumPath<String>>,
 ) -> Response {
     let req_path = path.map(|p| p.0).unwrap_or_default();
-    let rel = if req_path.is_empty() || req_path == "/" {
+    let trimmed = req_path.trim_start_matches('/');
+    let rel = if trimmed.is_empty() {
         "index.html"
     } else {
-        req_path.trim_start_matches('/')
+        trimmed
     };
 
-    if rel.contains("..") {
+    // Block traversal, Windows drive-letter absolute paths (`C:/...`), and UNC paths (`//...`).
+    let is_suspicious = rel.contains("..")
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+        || req_path.starts_with("//")
+        || rel.starts_with('/');
+    if is_suspicious {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
 
-    let disk_path = state.public_dir.join(rel);
-    if let Ok(bytes) = fs::read(&disk_path).await {
-        let mime = get_mime(&disk_path);
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "no-cache".to_string()),
-            ],
-            bytes,
-        )
-            .into_response();
+    let is_single_normal = {
+        let mut comps = Path::new(rel).components();
+        matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+    };
+
+    if is_single_normal && STATIC_ALLOWED_FILES.contains(&rel) {
+        let disk_path = state.public_dir.join(rel);
+        if let (Ok(pub_canon), Ok(disk_canon)) = (
+            std::fs::canonicalize(&state.public_dir).map(strip_win_unc),
+            std::fs::canonicalize(&disk_path).map(strip_win_unc),
+        ) {
+            if disk_canon.starts_with(&pub_canon) && disk_canon.is_file() {
+                if let Ok(bytes) = fs::read(&disk_canon).await {
+                    let mime = if rel == "logo.ico" {
+                        "image/x-icon".to_string()
+                    } else {
+                        get_mime(&disk_canon)
+                    };
+                    return (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, mime),
+                            (header::CACHE_CONTROL, "no-cache".to_string()),
+                        ],
+                        bytes,
+                    )
+                        .into_response();
+                }
+            }
+        }
     }
 
     match rel {
@@ -2001,6 +2080,12 @@ async fn serve_static(
             StatusCode::OK,
             [(header::CONTENT_TYPE, "image/png")],
             EMBED_LOGO_PNG,
+        )
+            .into_response(),
+        "logo.ico" => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "image/x-icon")],
+            EMBED_LOGO_ICO,
         )
             .into_response(),
         _ => {
@@ -2153,6 +2238,18 @@ async fn api_auth_register(
                 )
                     .into_response();
             }
+            if let Some(wait) = sec.check_and_record_registration(&ip) {
+                drop(sec);
+                broadcast(&state, "security", json!({ "audit": true }));
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!("Too many device registrations from this IP. Try again in {} seconds.", wait),
+                        "retryAfter": wait
+                    })),
+                )
+                    .into_response();
+            }
         }
         let needs_join_pin = !is_local && sec.policy.pin_enabled && !sec.qr_approved_ips.contains(&ip);
         if needs_join_pin && !ct_eq(&sec.pin, &join_pin) {
@@ -2275,6 +2372,18 @@ async fn api_auth_login(
                     Json(json!({
                         "error": format!("Too many failed attempts. Try again in {} seconds.", secs),
                         "lockoutSeconds": secs
+                    })),
+                )
+                    .into_response();
+            }
+            if let Some(wait) = sec.check_and_record_registration(&ip) {
+                drop(sec);
+                broadcast(&state, "security", json!({ "audit": true }));
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!("Too many device registrations from this IP. Try again in {} seconds.", wait),
+                        "retryAfter": wait
                     })),
                 )
                     .into_response();
@@ -2722,7 +2831,7 @@ async fn api_peers(
                     "id": d.id,
                     "name": disp_name,
                     "role": d.role,
-                    "ip": d.ip,
+                    "ip": if caller.is_local || d.id == caller.id { d.ip.as_str() } else { "" },
                     "isLocal": d.is_local,
                     "online": true,
                     "bio": bio,
@@ -2738,12 +2847,13 @@ async fn api_peers(
         .into_iter()
         .map(|d| {
             let is_on = seen_ids.contains(&d.id);
+            let show_ip = caller.is_local || d.id == caller.id;
             json!({
                 "id": d.id,
                 "name": d.name,
                 "role": d.role,
                 "createdAt": d.created_at,
-                "lastIp": d.last_ip,
+                "lastIp": if show_ip { d.last_ip.as_str() } else { "" },
                 "hasPassword": d.has_password,
                 "bio": d.bio,
                 "deviceModel": d.device_model,
@@ -3718,10 +3828,10 @@ async fn api_info(
         "hostname": net::get_hostname(),
         "engine": "Rust (Axum + Tokio)",
         "platform": std::env::consts::OS,
-        "receivedDir": state.received_dir.to_string_lossy(),
-        "sharedDir": state.shared_dir.to_string_lossy(),
-        "personalDir": state.personal_dir.to_string_lossy(),
-        "devicesDir": state.devices_dir.to_string_lossy(),
+        "receivedDir": if is_local { state.received_dir.to_string_lossy().to_string() } else { "Received".to_string() },
+        "sharedDir": if is_local { state.shared_dir.to_string_lossy().to_string() } else { "Shared".to_string() },
+        "personalDir": if is_local { state.personal_dir.to_string_lossy().to_string() } else { "Personal".to_string() },
+        "devicesDir": if is_local { state.devices_dir.to_string_lossy().to_string() } else { "Devices".to_string() },
         "categories": CATEGORY_FOLDERS,
         "isLocal": is_local,
         "me": caller.me_json(),
@@ -4658,7 +4768,6 @@ async fn api_list_files(
     }
     let abs = resolved.abs_path;
     let api_dir = resolved.api_rel;
-    let _ = fs::create_dir_all(&abs).await;
 
     let mut items = Vec::new();
     if let Ok(mut rd) = fs::read_dir(&abs).await {
@@ -4798,9 +4907,15 @@ async fn api_upload_direct(
     let owner_id = dest.owner_id;
     let direction = dest.direction;
 
+    if !caller.is_local {
+        if let Err(resp) = check_host_disk_reserve(&sec_root, 0) {
+            return resp;
+        }
+    }
+
     if let Some(parent) = target_raw.parent() {
-        if let Err(e) = fs::create_dir_all(parent).await {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        if fs::create_dir_all(parent).await.is_err() {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
         }
     }
 
@@ -4813,7 +4928,7 @@ async fn api_upload_direct(
 
     let file = match fs::File::create(&temp_path).await {
         Ok(f) => f,
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(_) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed"),
     };
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
     let mut stream = body.into_data_stream();
@@ -4822,32 +4937,32 @@ async fn api_upload_direct(
     while let Some(chunk_res) = stream.next().await {
         match chunk_res {
             Ok(chunk) => {
-                if let Err(e) = writer.write_all(&chunk).await {
+                if writer.write_all(&chunk).await.is_err() {
                     drop(writer);
                     let _ = fs::remove_file(&temp_path).await;
-                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
                 }
                 written += chunk.len() as u64;
             }
-            Err(e) => {
+            Err(_) => {
                 drop(writer);
                 let _ = fs::remove_file(&temp_path).await;
-                return json_err(StatusCode::BAD_REQUEST, &e.to_string());
+                return json_err(StatusCode::BAD_REQUEST, "Invalid upload stream");
             }
         }
     }
 
-    if let Err(e) = writer.flush().await {
+    if writer.flush().await.is_err() {
         drop(writer);
         let _ = fs::remove_file(&temp_path).await;
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
     }
     drop(writer);
 
     let unique_final = get_unique_path_sync(&final_path);
-    if let Err(e) = fs::rename(&temp_path, &unique_final).await {
+    if fs::rename(&temp_path, &unique_final).await.is_err() {
         let _ = fs::remove_file(&temp_path).await;
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not finalize upload");
     }
 
     invalidate_stats(&state);
@@ -4968,9 +5083,16 @@ async fn api_upload_init(
     let owner_id = dest.owner_id;
     let direction = dest.direction;
 
+    let total_size = body.size.unwrap_or(0);
+    if !caller.is_local {
+        if let Err(resp) = check_host_disk_reserve(&sec_root, total_size) {
+            return resp;
+        }
+    }
+
     if let Some(parent) = target_raw.parent() {
-        if let Err(e) = fs::create_dir_all(parent).await {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        if fs::create_dir_all(parent).await.is_err() {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
         }
     }
 
@@ -4981,7 +5103,6 @@ async fn api_upload_init(
         final_path.to_string_lossy(),
         &upload_id[..8]
     ));
-    let total_size = body.size.unwrap_or(0);
 
     let tp = temp_path.clone();
     let file_res = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
@@ -5000,8 +5121,7 @@ async fn api_upload_init(
 
     let file = match file_res {
         Ok(Ok(f)) => f,
-        Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        _ => return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed"),
     };
 
     let final_name = final_path
@@ -5146,11 +5266,8 @@ async fn api_upload_chunk(
             let sess = session.clone();
             let res = tokio::task::spawn_blocking(move || write_all_at(&sess.file, &to_write, pos))
                 .await;
-            if let Err(e) = res
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()))
-            {
-                return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            if res.is_err() || matches!(res, Ok(Err(_))) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
             }
         }
     }
@@ -5159,11 +5276,8 @@ async fn api_upload_chunk(
         let pos = write_pos;
         let sess = session.clone();
         let res = tokio::task::spawn_blocking(move || write_all_at(&sess.file, &batch, pos)).await;
-        if let Err(e) = res
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-        {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        if res.is_err() || matches!(res, Ok(Err(_))) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Upload write failed");
         }
     }
 
@@ -5243,9 +5357,9 @@ async fn api_upload_complete(
     drop(session);
 
     let unique_final = get_unique_path_sync(&final_path);
-    if let Err(e) = fs::rename(&temp_path, &unique_final).await {
+    if fs::rename(&temp_path, &unique_final).await.is_err() {
         let _ = fs::remove_file(&temp_path).await;
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not finalize upload");
     }
 
     invalidate_stats(&state);
@@ -5702,8 +5816,8 @@ async fn api_create_folder(
         return resp;
     }
     let target = resolved.abs_path.join(&folder);
-    if let Err(e) = fs::create_dir_all(&target).await {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    if fs::create_dir_all(&target).await.is_err() {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not create folder");
     }
     invalidate_stats(&state);
     let rel_out = format!("{}/{}", resolved.api_rel, folder);
@@ -5761,8 +5875,8 @@ async fn api_rename(
             "An item with that name already exists",
         );
     }
-    if let Err(e) = fs::rename(&old_abs, &new_abs).await {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    if fs::rename(&old_abs, &new_abs).await.is_err() {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Rename failed");
     }
     let new_rel_inside = new_abs
         .strip_prefix(&sec_root)
@@ -6689,6 +6803,165 @@ mod security_tests {
                 .unwrap_or(""),
             "text/html; charset=utf-8"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn critical_serve_static_blocks_windows_abs_and_unc_paths() {
+        let tmp = temp_test_dir("static_sec");
+        let pub_dir = tmp.join("public");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::write(pub_dir.join("index.html"), "<html>ok</html>").unwrap();
+        std::fs::write(tmp.join("secret.json"), "{\"hash\":\"secret\"}").unwrap();
+        let state = make_test_state(&tmp);
+
+        for bad in [
+            "C:/Windows/win.ini",
+            "D:/LocalDrop-Rust/.localdrop_devices.json",
+            "//localhost/c$/Windows/win.ini",
+            "..\\secret.json",
+            "../secret.json",
+            "Shared/Code/evil.js",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+            let r = serve_static(State(state.clone()), h, Some(AxumPath(bad.to_string()))).await;
+            assert!(
+                r.status() == StatusCode::FORBIDDEN || r.status() == StatusCode::NOT_FOUND,
+                "path '{}' unexpectedly returned {}",
+                bad,
+                r.status()
+            );
+        }
+
+        for good in ["index.html", "logo.png", "logo.ico"] {
+            let r = serve_static(
+                State(state.clone()),
+                HeaderMap::new(),
+                Some(AxumPath(good.to_string())),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "expected 200 for '{}'", good);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn critical_harden_headers_protects_non_ui_routes() {
+        let mut evil_html = HeaderMap::new();
+        evil_html.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        harden_file_response_headers("/D:/Shared/Code/evil.html", &mut evil_html);
+        assert_eq!(
+            evil_html
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "sandbox"
+        );
+
+        let mut evil_js = HeaderMap::new();
+        evil_js.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript"),
+        );
+        harden_file_response_headers("/anything/evil.js", &mut evil_js);
+        assert_eq!(
+            evil_js.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "text/plain; charset=utf-8"
+        );
+
+        let mut ui_js = HeaderMap::new();
+        ui_js.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        );
+        harden_file_response_headers("/app.js", &mut ui_js);
+        assert_eq!(
+            ui_js.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn high_protected_category_dir_catches_trailing_dots() {
+        assert!(is_protected_category_dir("Shared/Images."));
+        assert!(is_protected_category_dir("Received/Videos. "));
+        assert!(is_protected_category_dir("Devices/LD-1234/Shared/Code."));
+        assert!(is_protected_category_dir("Personal."));
+        assert!(!is_protected_category_dir("Shared/Images/vacation"));
+    }
+
+    #[test]
+    fn high_registration_rate_limit_enforced() {
+        let mut sec = SecurityManager::new(None);
+        let ip = "192.168.0.55";
+        for _ in 0..security::MAX_REGISTRATIONS_PER_WINDOW {
+            assert!(sec.check_and_record_registration(ip).is_none());
+        }
+        assert!(sec.check_and_record_registration(ip).is_some());
+        sec.unblock_ip(ip);
+        assert!(sec.check_and_record_registration(ip).is_none());
+    }
+
+    #[test]
+    fn low_sse_scopes_peer_and_storage_perm_events() {
+        let peer_ev = json!({
+            "action": "request",
+            "fromId": "LD-1111",
+            "targetId": "LD-2222"
+        })
+        .to_string();
+        assert_eq!(filter_sse_event("peer", &peer_ev, "LD-9999", false, false), "{}");
+        assert_eq!(filter_sse_event("peer", &peer_ev, "LD-1111", false, false), peer_ev);
+        assert_eq!(filter_sse_event("peer", &peer_ev, "LD-2222", false, false), peer_ev);
+        assert_eq!(filter_sse_event("peer", &peer_ev, "ADMIN", true, false), peer_ev);
+
+        let perm_ev = json!({ "action": "request", "deviceId": "LD-1111" }).to_string();
+        assert_eq!(
+            filter_sse_event("storage_perm", &perm_ev, "LD-9999", false, false),
+            "{}"
+        );
+        assert_eq!(
+            filter_sse_event("storage_perm", &perm_ev, "LD-1111", false, false),
+            perm_ev
+        );
+        assert_eq!(
+            filter_sse_event("storage_perm", &perm_ev, "ADMIN", true, false),
+            perm_ev
+        );
+    }
+
+    #[tokio::test]
+    async fn high_api_list_files_does_not_create_dirs() {
+        let tmp = temp_test_dir("no_get_mkdir");
+        let state = make_test_state(&tmp);
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234);
+        let ghost_dir = state.shared_dir.join("should_not_exist");
+        assert!(!ghost_dir.exists());
+
+        let resp = api_list_files(
+            State(state),
+            ConnectInfo(loopback),
+            HeaderMap::new(),
+            Query(DirQuery {
+                scope: Some("shared".to_string()),
+                section: None,
+                category: None,
+                dir: Some("Shared/should_not_exist".to_string()),
+                vault_id: None,
+                owner_filter: None,
+                section_filter: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!ghost_dir.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

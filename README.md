@@ -160,7 +160,9 @@ LocalDrop Rust is built with a **defense-in-depth, fail-closed** posture tailore
 | **Password Protection** | Versioned `a2$` **Argon2id** hashing (`spawn_blocking`) + automatic legacy SHA-256 upgrade | `src/devices.rs`, `src/main.rs` |
 | **Admin Proxy Defense** | Local-only `ADMIN` (blocks proxy headers & remote `ADMIN` login); optional `LOCALDROP_ADMIN_TOKEN` cookie | `src/main.rs` |
 | **DNS-Rebinding Defense** | Explicit `Host` header allowlist (`LOCALDROP_ALLOWED_HOSTS`) | `src/main.rs` |
-| **Stored XSS on Files** | `/api/files/*` JS → `text/plain`, HTML/SVG/XML → `CSP: sandbox` | `src/main.rs` |
+| **Static File Containment** | Strict allowlist + rejects `..`, `\`, `:`, drive-letter & UNC paths (`403`) + `canonicalize()` | `src/main.rs` |
+| **Stored XSS on Files** | Every non-UI route: JS → `text/plain`, HTML/SVG/XML → `CSP: sandbox` | `src/main.rs` |
+| **Abuse & Disk-Fill Defense** | Per-IP registration rate limit (`5/10m` → `429`), `512 MB` free-disk upload guard (`507`) | `src/security.rs`, `src/main.rs` |
 | **Upload & Archive Integrity** | Chunk byte-range completeness (`409`), ZIP32 limits (`413`) | `src/main.rs`, `src/zip_stream.rs` |
 | **Timing Attack Resistance** | Constant-time string comparison (`ct_eq`) | `src/security.rs` |
 | **Session Integrity** | 24-byte random hex token, `HttpOnly; SameSite=Strict`, IP-bound, `Max-Age=86400` | `src/devices.rs`, `src/main.rs` |
@@ -280,7 +282,7 @@ LocalDrop-Rust/
    git clone https://github.com/Nauman-rajput/Local-file-sharing.git
    cd Local-file-sharing
    ```
-   *(Or extract `LocalDrop-Rust-v1.0.1-win64.zip` from Releases.)*
+   *(Or extract `LocalDrop-Rust-v1.0.2-win64.zip` from Releases.)*
 2. **Run Automated Setup (`setup.bat`):**
    Double-click **`setup.bat`**. It automatically checks your system, verifies `localdrop.exe` (or installs Rust & builds if missing), creates categorized storage folders, detects your LAN IP & port `8080`, configures the hardened `LocalSubnet`-only Windows Firewall rule, creates a Desktop shortcut with the LocalDrop icon, and offers to launch immediately.
    ```powershell

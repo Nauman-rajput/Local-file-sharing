@@ -4437,6 +4437,8 @@
         try { state.eventSource.close(); } catch (_) {}
         state.eventSource = null;
       }
+      try { localStorage.removeItem(notifStorageKey()); } catch (_) {}
+      state.notifications = [];
       state.me = null;
       state.unlockedVaults = [];
       state.activeVaultId = '';
