@@ -50,6 +50,77 @@ pub(crate) const EMBED_LOGO_SVG: &str = include_str!("../../public/logo.svg");
 pub(crate) const EMBED_LOGO_PNG: &[u8] = include_bytes!("../../public/logo.png");
 pub(crate) const EMBED_LOGO_ICO: &[u8] = include_bytes!("../../public/logo.ico");
 
+pub(crate) const EMBED_JS_MODULES: &[(&str, &str)] = &[
+    (
+        "assets/js/app.js",
+        include_str!("../../public/assets/js/app.js"),
+    ),
+    (
+        "assets/js/core/state.js",
+        include_str!("../../public/assets/js/core/state.js"),
+    ),
+    (
+        "assets/js/core/registry.js",
+        include_str!("../../public/assets/js/core/registry.js"),
+    ),
+    (
+        "assets/js/core/api.js",
+        include_str!("../../public/assets/js/core/api.js"),
+    ),
+    (
+        "assets/js/core/events.js",
+        include_str!("../../public/assets/js/core/events.js"),
+    ),
+    (
+        "assets/js/utils/format.js",
+        include_str!("../../public/assets/js/utils/format.js"),
+    ),
+    (
+        "assets/js/components/toast.js",
+        include_str!("../../public/assets/js/components/toast.js"),
+    ),
+    (
+        "assets/js/components/sound.js",
+        include_str!("../../public/assets/js/components/sound.js"),
+    ),
+    (
+        "assets/js/components/notifications.js",
+        include_str!("../../public/assets/js/components/notifications.js"),
+    ),
+    (
+        "assets/js/features/auth/index.js",
+        include_str!("../../public/assets/js/features/auth/index.js"),
+    ),
+    (
+        "assets/js/features/devices/index.js",
+        include_str!("../../public/assets/js/features/devices/index.js"),
+    ),
+    (
+        "assets/js/features/transfers/files.js",
+        include_str!("../../public/assets/js/features/transfers/files.js"),
+    ),
+    (
+        "assets/js/features/transfers/upload.js",
+        include_str!("../../public/assets/js/features/transfers/upload.js"),
+    ),
+    (
+        "assets/js/features/transfers/notes.js",
+        include_str!("../../public/assets/js/features/transfers/notes.js"),
+    ),
+    (
+        "assets/js/features/messaging/index.js",
+        include_str!("../../public/assets/js/features/messaging/index.js"),
+    ),
+    (
+        "assets/js/features/profile/index.js",
+        include_str!("../../public/assets/js/features/profile/index.js"),
+    ),
+    (
+        "assets/js/features/admin/index.js",
+        include_str!("../../public/assets/js/features/admin/index.js"),
+    ),
+];
+
 pub(crate) const STATIC_ALLOWED_FILES: &[&str] = &[
     "index.html",
     "error.html",
@@ -59,6 +130,23 @@ pub(crate) const STATIC_ALLOWED_FILES: &[&str] = &[
     "logo.svg",
     "logo.png",
     "logo.ico",
+    "assets/js/app.js",
+    "assets/js/core/state.js",
+    "assets/js/core/registry.js",
+    "assets/js/core/api.js",
+    "assets/js/core/events.js",
+    "assets/js/utils/format.js",
+    "assets/js/components/toast.js",
+    "assets/js/components/sound.js",
+    "assets/js/components/notifications.js",
+    "assets/js/features/auth/index.js",
+    "assets/js/features/devices/index.js",
+    "assets/js/features/transfers/files.js",
+    "assets/js/features/transfers/upload.js",
+    "assets/js/features/transfers/notes.js",
+    "assets/js/features/messaging/index.js",
+    "assets/js/features/profile/index.js",
+    "assets/js/features/admin/index.js",
 ];
 
 #[derive(Deserialize)]
@@ -134,12 +222,12 @@ pub(crate) async fn serve_static(
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
 
-    let is_single_normal = {
-        let mut comps = Path::new(rel).components();
-        matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+    let all_normal = {
+        let mut comps = Path::new(rel).components().peekable();
+        comps.peek().is_some() && comps.all(|c| matches!(c, Component::Normal(_)))
     };
 
-    if is_single_normal && STATIC_ALLOWED_FILES.contains(&rel) {
+    if all_normal && STATIC_ALLOWED_FILES.contains(&rel) {
         let disk_path = state.public_dir.join(rel);
         if let (Ok(pub_canon), Ok(disk_canon)) = (
             std::fs::canonicalize(&state.public_dir).map(strip_win_unc),
@@ -149,6 +237,8 @@ pub(crate) async fn serve_static(
                 if let Ok(bytes) = fs::read(&disk_canon).await {
                     let mime = if rel == "logo.ico" {
                         "image/x-icon".to_string()
+                    } else if rel.ends_with(".js") {
+                        "application/javascript; charset=utf-8".to_string()
                     } else {
                         get_mime(&disk_canon)
                     };
@@ -164,6 +254,18 @@ pub(crate) async fn serve_static(
                 }
             }
         }
+    }
+
+    if let Some((_, body)) = EMBED_JS_MODULES.iter().find(|(p, _)| *p == rel) {
+        return (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            )],
+            *body,
+        )
+            .into_response();
     }
 
     match rel {

@@ -81,17 +81,10 @@ pub(crate) enum PathOp {
 }
 
 pub(crate) fn is_builtin_ui_asset(path: &str) -> bool {
-    matches!(
-        path,
-        "/" | "/index.html"
-            | "/error.html"
-            | "/styles.css"
-            | "/redesign.css"
-            | "/app.js"
-            | "/logo.svg"
-            | "/logo.png"
-            | "/logo.ico"
-    ) || path.starts_with("/assets/js/")
+    path == "/"
+        || path
+            .strip_prefix('/')
+            .is_some_and(|r| crate::app::router::STATIC_ALLOWED_FILES.contains(&r))
 }
 
 /// BUG-05 + CSP gadget hardening: Every non-UI HTTP response (including `/api/files/*` and any

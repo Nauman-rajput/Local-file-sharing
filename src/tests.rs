@@ -1,5 +1,4 @@
-
-use crate::app::router::serve_static;
+use crate::app::router::{serve_static, STATIC_ALLOWED_FILES};
 use crate::app::state::{AppState, ConnectedDevice};
 use crate::domains::auth::api::{api_auth_login, api_auth_register, LoginReq, RegisterReq};
 use crate::domains::devices::api::get_device_stats;
@@ -1065,6 +1064,65 @@ async fn phase2_chunked_upload_incomplete_409_and_abort_cleanup() {
     assert!(!temp_path.exists());
     assert_eq!(state.upload_tracker.read().unwrap().global_count, 0);
     assert_eq!(state.upload_tracker.read().unwrap().reserved_bytes, 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase3_static_es_modules_served_and_traversal_blocked() {
+    let tmp = temp_test_dir("es_modules");
+    let state = make_test_state(&tmp);
+
+    for rel in STATIC_ALLOWED_FILES
+        .iter()
+        .filter(|p| p.starts_with("assets/js/"))
+    {
+        let resp = serve_static(
+            State(state.clone()),
+            HeaderMap::new(),
+            Some(AxumPath((*rel).to_string())),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for '{}'", rel);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(ct, "application/javascript; charset=utf-8");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        );
+        let full_path = format!("/{}", rel);
+        harden_file_response_headers(&full_path, &mut hdrs);
+        assert_eq!(
+            hdrs.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "application/javascript; charset=utf-8"
+        );
+    }
+
+    let mut evil = HeaderMap::new();
+    evil.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    harden_file_response_headers("/assets/js/evil.js", &mut evil);
+    assert_eq!(
+        evil.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "text/plain; charset=utf-8"
+    );
+
+    let trav = serve_static(
+        State(state),
+        HeaderMap::new(),
+        Some(AxumPath("assets/js/../../Cargo.toml".to_string())),
+    )
+    .await;
+    assert_eq!(trav.status(), StatusCode::FORBIDDEN);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
