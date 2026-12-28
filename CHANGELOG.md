@@ -2,6 +2,23 @@
 
 All notable changes to **LocalDrop Rust** are documented in this file.
 
+## [1.1.0] - 2026-12-29
+
+### Architecture
+- **Backend Domain-Oriented Modular Monolith (`src/`):** Decomposed the single-file backend into clear layers: `src/app/` (`config`, `state`, `bootstrap`, `router`), `src/shared/` (`errors`, `ids`, `time`, `validation`), `src/infrastructure/` (`persistence`, `filesystem`, `network`, `realtime`, `security`, `observability`), `src/domains/` (`auth`, `devices`, `file_transfer`, `messaging`, `profiles`, `admin`), and `src/tests.rs`. `src/main.rs` is now a slim entrypoint.
+- **Frontend Modularization (`public/assets/js/`):** Split `public/app.js` (4,836 lines) into **17 native Vanilla ES modules** with zero build step, zero circular imports (`core/registry.js`), and **zero visual design change** (CSS, HTML layout, classes, labels, and animations frozen). All 17 modules are embedded via `include_str!` and strictly allowlisted in `STATIC_ALLOWED_FILES` so standalone `localdrop.exe` runs offline with zero external files.
+
+### Security & Reliability Hardening
+- **Durable Persistence & Rollback:** `atomic_write()` logs structured JSON errors to stderr; `DeviceManager`, `ExchangeTracker`, `MessagingStore`, `profiles`, and Quick Text notes (`save_notes_durable`) propagate durable write errors, roll back in-memory state, and return `HTTP 500` instead of silent success.
+- **Strict ZIP32 Boundary Validation:** Validates entry count (`65,000`), normalized UTF-8 filename length (`u16::MAX`), individual file size, running local-header + payload + data-descriptor offsets, central directory size, and EOCD total against `u32::MAX` / `MAX_ZIP32_BYTES`, plus runtime growth checks during streaming.
+- **Cookie-Only Auth & Combined Rate Limits:** Removed raw `"token"` from `/api/auth/register` and `/api/auth/login` JSON bodies (sessions delivered strictly via `HttpOnly; SameSite=Strict` `ld_token` cookie). Fixed login erroneously consuming registration rate-limit slots. Added combined `(ip, account)` lockout (`5` attempts) + IP-wide ceiling (`15` attempts) + progressive backoff delays.
+- **Upload Resource Limits & Cleanup:** Enforces global (`64`) and per-device (`16`) concurrent caps, `16 GiB` reserved capacity cap, `64 MiB` per-chunk cap, RAII `DirectUploadGuard` cleanup on disconnect, `f.set_len` error propagation, periodic `16 MiB` disk-reserve checks on direct streams, and startup `*.ldpart` orphan sweeping.
+- **Supervision & Observability:** Supervised chunked-upload janitor with `watch` shutdown channel + `JoinHandle`, `axum::serve(...).with_graceful_shutdown(...)`, structured JSON stderr logging (`log_event`), and atomic operational `Metrics`.
+
+### Documentation & Verification
+- Added `docs/ARCHITECTURE.md` (layer map, ES module contract, operational limits, and non-destructive future SQLite migration & rollback guide) and updated `SECURITY.md` with the explicit plain-HTTP/LAN threat model and `LOCALDROP_ADMIN_TOKEN` guidance.
+- Expanded automated suite to **28/28 passing tests**, **0 clippy warnings**, and verified **38/38 live E2E checks** against the standalone release binary.
+
 ## [1.0.2] - 2026-12-28
 
 ### Security Fixes (Critical / High / Low)
