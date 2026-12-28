@@ -97,14 +97,8 @@ pub fn get_disk_free_bytes(path: &std::path::Path) -> Option<u64> {
     let mut total: u64 = 0;
     let mut total_free: u64 = 0;
 
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_avail,
-            &mut total,
-            &mut total_free,
-        )
-    };
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free) };
     if ok != 0 {
         Some(free_avail)
     } else {

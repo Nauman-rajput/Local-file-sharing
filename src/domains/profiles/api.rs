@@ -1,8 +1,15 @@
 // ---------- Profile & Settings endpoints ----------
 // Own profile (name / bio / model / password / settings / avatar) plus public
 // profiles of other registered devices. Password data never leaves the server.
-use crate::devices::{SettingsPatch, ADMIN_ID};
-use crate::{broadcast, enforce_access, json_err, AppState};
+use crate::app::state::AppState;
+use crate::domains::auth::service::verify_login_async;
+use crate::domains::devices::api::get_device_stats;
+use crate::domains::devices::models::{SettingsPatch, ADMIN_ID};
+use crate::domains::devices::repository::hash_password_argon2;
+use crate::infrastructure::realtime::sse::broadcast;
+use crate::infrastructure::security::manager::MAX_FAILED_ATTEMPTS;
+use crate::infrastructure::security::middleware::enforce_access;
+use crate::shared::errors::json_err;
 use axum::{
     body::Body,
     extract::{ConnectInfo, Path as AxumPath, State},
@@ -129,7 +136,7 @@ async fn api_profile_update(
                 }
             }
         }
-        let stats = crate::get_device_stats(&state);
+        let stats = get_device_stats(&state);
         broadcast(&state, "devices", stats);
     }
 
@@ -139,7 +146,11 @@ async fn api_profile_update(
         "profile_update",
         &format!("{} updated their profile", caller.id),
     );
-    broadcast(&state, "profile", json!({ "action": "update", "id": dev.id }));
+    broadcast(
+        &state,
+        "profile",
+        json!({ "action": "update", "id": dev.id }),
+    );
 
     Json(json!({
         "ok": true,
@@ -190,7 +201,7 @@ async fn api_profile_password(
             }
         }
         let current = body.current_password.as_deref().unwrap_or("").to_string();
-        let verify = crate::verify_login_async(&state, Some(caller.id.clone()), current).await;
+        let verify = verify_login_async(&state, Some(caller.id.clone()), current).await;
         if verify.is_err() {
             let (attempts, locked_secs) = state
                 .security
@@ -208,7 +219,7 @@ async fn api_profile_password(
                 )
                     .into_response();
             }
-            let left = crate::security::MAX_FAILED_ATTEMPTS.saturating_sub(attempts);
+            let left = MAX_FAILED_ATTEMPTS.saturating_sub(attempts);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -222,10 +233,13 @@ async fn api_profile_password(
 
     let next_len = next.chars().count();
     if !(4..=64).contains(&next_len) {
-        return json_err(StatusCode::BAD_REQUEST, "Password must be 4 to 64 characters");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Password must be 4 to 64 characters",
+        );
     }
     let next_pw = next.to_string();
-    let hash_res = tokio::task::spawn_blocking(move || crate::devices::hash_password_argon2(&next_pw)).await;
+    let hash_res = tokio::task::spawn_blocking(move || hash_password_argon2(&next_pw)).await;
     let new_hash = match hash_res {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -245,10 +259,7 @@ async fn api_profile_password(
         .device_mgr
         .write()
         .unwrap()
-        .revoke_other_sessions(
-            &caller.id,
-            caller.token.as_deref().unwrap_or(""),
-        );
+        .revoke_other_sessions(&caller.id, caller.token.as_deref().unwrap_or(""));
 
     state.security.write().unwrap().log(
         "info",
@@ -354,7 +365,10 @@ async fn api_profile_avatar_upload(
 
     let dir = avatar_dir(&state, &caller.id);
     if std::fs::create_dir_all(&dir).is_err() {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Cannot create avatar folder");
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot create avatar folder",
+        );
     }
     remove_avatar_files(&state, &caller.id);
     let file_path = dir.join(format!("avatar.{}", ext));
@@ -377,7 +391,11 @@ async fn api_profile_avatar_upload(
         "avatar_update",
         &format!("{} updated their profile photo", caller.id),
     );
-    broadcast(&state, "profile", json!({ "action": "avatar", "id": caller.id }));
+    broadcast(
+        &state,
+        "profile",
+        json!({ "action": "avatar", "id": caller.id }),
+    );
 
     Json(json!({
         "ok": true,
@@ -397,10 +415,19 @@ async fn api_profile_avatar_delete(
         Err(resp) => return resp,
     };
     remove_avatar_files(&state, &caller.id);
-    if let Err(e) = state.device_mgr.write().unwrap().set_avatar_ext(&caller.id, "") {
+    if let Err(e) = state
+        .device_mgr
+        .write()
+        .unwrap()
+        .set_avatar_ext(&caller.id, "")
+    {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e);
     }
-    broadcast(&state, "profile", json!({ "action": "avatar", "id": caller.id }));
+    broadcast(
+        &state,
+        "profile",
+        json!({ "action": "avatar", "id": caller.id }),
+    );
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -416,14 +443,24 @@ async fn api_profile_public(
     };
     let target = id.trim().to_uppercase();
     if target != ADMIN_ID
-        && state.device_mgr.read().unwrap().get_device(&target).is_none()
+        && state
+            .device_mgr
+            .read()
+            .unwrap()
+            .get_device(&target)
+            .is_none()
     {
         return json_err(StatusCode::NOT_FOUND, "Device not found");
     }
     let dev = state.device_mgr.read().unwrap().get_device(&target);
     let online = target == ADMIN_ID
         || target == caller.id
-        || state.devices.read().unwrap().values().any(|d| d.id == target);
+        || state
+            .devices
+            .read()
+            .unwrap()
+            .values()
+            .any(|d| d.id == target);
     let (name, role, bio, device_model, has_avatar, created_at) = match dev {
         Some(d) => (
             d.name,

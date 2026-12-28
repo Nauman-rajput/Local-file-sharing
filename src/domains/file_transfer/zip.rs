@@ -130,9 +130,7 @@ fn dos_datetime(mtime: SystemTime) -> (u16, u16) {
 
 /// Streams a valid STORE-method ZIP archive (with UTF-8 filenames and CRC32 data descriptors)
 /// over an async bounded channel without buffering full files in RAM.
-pub fn spawn_zip_stream(
-    entries: Vec<ZipEntry>,
-) -> mpsc::Receiver<Result<Bytes, io::Error>> {
+pub fn spawn_zip_stream(entries: Vec<ZipEntry>) -> mpsc::Receiver<Result<Bytes, io::Error>> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
 
     tokio::spawn(async move {

@@ -254,14 +254,14 @@ impl SecurityManager {
         };
 
         // Track higher IP-wide ceiling across accounts to stop distributed/password-spray attacks
-        let ip_entry = self
-            .ip_failed_attempts
-            .entry(ip.to_string())
-            .or_insert(FailedAttemptRecord {
-                count: 0,
-                locked_until: None,
-                last: now,
-            });
+        let ip_entry =
+            self.ip_failed_attempts
+                .entry(ip.to_string())
+                .or_insert(FailedAttemptRecord {
+                    count: 0,
+                    locked_until: None,
+                    last: now,
+                });
         if ip_entry.last.elapsed() > LOCKOUT_DURATION {
             ip_entry.count = 0;
             ip_entry.locked_until = None;
@@ -364,7 +364,12 @@ impl SecurityManager {
         if queue.len() >= MAX_REGISTRATIONS_PER_WINDOW {
             let wait = queue
                 .front()
-                .map(|&f| REGISTRATION_WINDOW.saturating_sub(now.duration_since(f)).as_secs().max(1))
+                .map(|&f| {
+                    REGISTRATION_WINDOW
+                        .saturating_sub(now.duration_since(f))
+                        .as_secs()
+                        .max(1)
+                })
                 .unwrap_or(REGISTRATION_WINDOW.as_secs());
             self.log(
                 "warn",
@@ -385,7 +390,12 @@ impl SecurityManager {
             .retain(|k, _| k != ip && !k.starts_with(&prefix));
         self.ip_failed_attempts.remove(ip);
         self.registration_times.remove(ip);
-        self.log("info", ip, "unblock_ip", "Device IP unblocked by laptop host");
+        self.log(
+            "info",
+            ip,
+            "unblock_ip",
+            "Device IP unblocked by laptop host",
+        );
     }
 
     pub fn approve_ip(&mut self, ip: &str) {

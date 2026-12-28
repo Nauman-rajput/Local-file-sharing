@@ -1,247 +1,20 @@
-use crate::security::{ct_eq, generate_token};
+use crate::domains::devices::models::{
+    canonical_pair, AllStorageRequest, LoginErr, PeerRequest, PublicDevice, RegisteredDevice,
+    SessionInfo, SettingsPatch, UserSettings, ADMIN_ID,
+};
+use crate::infrastructure::persistence::json_store::{atomic_write, DeviceRepository};
+use crate::infrastructure::security::manager::{ct_eq, generate_token};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
 use rand::Rng;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{HashMap, HashSet},
-    io::Write,
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const ADMIN_ID: &str = "ADMIN";
-
-/// Per-user preferences stored server-side so they follow the Device ID across browsers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UserSettings {
-    #[serde(rename = "viewMode")]
-    pub view_mode: String,
-    #[serde(rename = "parallelStreams")]
-    pub parallel_streams: u8,
-    #[serde(rename = "autoAcceptContacts")]
-    pub auto_accept_contacts: bool,
-    #[serde(rename = "messageSounds")]
-    pub message_sounds: bool,
-}
-
-impl Default for UserSettings {
-    fn default() -> Self {
-        Self {
-            view_mode: "grid".to_string(),
-            parallel_streams: 4,
-            auto_accept_contacts: false,
-            message_sounds: true,
-        }
-    }
-}
-
-/// Partial update for UserSettings (only present fields are applied).
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SettingsPatch {
-    #[serde(rename = "viewMode")]
-    pub view_mode: Option<String>,
-    #[serde(rename = "parallelStreams")]
-    pub parallel_streams: Option<u8>,
-    #[serde(rename = "autoAcceptContacts")]
-    pub auto_accept_contacts: Option<bool>,
-    #[serde(rename = "messageSounds")]
-    pub message_sounds: Option<bool>,
-}
-
-/// Writes data to a unique temp file in the same directory, flushes to disk with `sync_all`,
-/// and atomically replaces `path` WITHOUT deleting the old file first.
-pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "state".to_string());
-    let tmp = parent.join(format!(
-        "{}.{}.{}.tmp",
-        file_name,
-        std::process::id(),
-        generate_token(6)
-    ));
-
-    {
-        let mut f = std::fs::File::create(&tmp).inspect_err(|e| {
-            eprintln!(
-                "{{\"level\":\"error\",\"event\":\"atomic_write_create\",\"path\":{:?},\"error\":{:?}}}",
-                path.display().to_string(),
-                e.to_string()
-            );
-        })?;
-        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
-            eprintln!(
-                "{{\"level\":\"error\",\"event\":\"atomic_write_sync\",\"path\":{:?},\"error\":{:?}}}",
-                path.display().to_string(),
-                e.to_string()
-            );
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-
-    let replace_res = replace_file_atomic(&tmp, path);
-    if let Err(ref e) = replace_res {
-        eprintln!(
-            "{{\"level\":\"error\",\"event\":\"atomic_write_replace\",\"path\":{:?},\"error\":{:?}}}",
-            path.display().to_string(),
-            e.to_string()
-        );
-        let _ = std::fs::remove_file(&tmp);
-    }
-    replace_res
-}
-
-#[cfg(unix)]
-fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dst)
-}
-
-#[cfg(windows)]
-fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(
-            lpExistingFileName: *const u16,
-            lpNewFileName: *const u16,
-            dwFlags: u32,
-        ) -> i32;
-    }
-
-    let tmp_w: Vec<u16> = tmp
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_w: Vec<u16> = dst
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let ok = unsafe {
-        MoveFileExW(
-            tmp_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisteredDevice {
-    pub id: String,
-    pub name: String,
-    pub role: String, // "admin" | "device"
-    pub password_salt: String,
-    pub password_hash: String,
-    pub created_at: u64,
-    pub last_ip: String,
-    #[serde(default)]
-    pub bio: String,
-    #[serde(default)]
-    pub avatar_ext: String,
-    #[serde(default)]
-    pub device_model: String,
-    #[serde(default)]
-    pub settings: UserSettings,
-    #[serde(default)]
-    pub updated_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PublicDevice {
-    pub id: String,
-    pub name: String,
-    pub role: String,
-    #[serde(rename = "createdAt")]
-    pub created_at: u64,
-    #[serde(rename = "lastIp")]
-    pub last_ip: String,
-    #[serde(rename = "hasPassword")]
-    pub has_password: bool,
-    #[serde(rename = "bio")]
-    pub bio: String,
-    #[serde(rename = "deviceModel")]
-    pub device_model: String,
-    #[serde(rename = "hasAvatar")]
-    pub has_avatar: bool,
-}
-
-impl RegisteredDevice {
-    pub fn to_public(&self) -> PublicDevice {
-        PublicDevice {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            role: self.role.clone(),
-            created_at: self.created_at,
-            last_ip: self.last_ip.clone(),
-            has_password: !self.password_hash.is_empty(),
-            bio: self.bio.clone(),
-            device_model: self.device_model.clone(),
-            has_avatar: !self.avatar_ext.is_empty(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionInfo {
-    pub token: String,
-    pub device_id: String,
-    pub ip: String,
-    pub unlocked_vaults: HashSet<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PeerRequest {
-    #[serde(rename = "fromId")]
-    pub from_id: String,
-    #[serde(rename = "fromName")]
-    pub from_name: String,
-    #[serde(rename = "fromIp")]
-    pub from_ip: String,
-    #[serde(rename = "targetId")]
-    pub target_id: String,
-    #[serde(rename = "requestedAt")]
-    pub requested_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AllStorageRequest {
-    #[serde(rename = "deviceId")]
-    pub device_id: String,
-    #[serde(rename = "deviceName")]
-    pub device_name: String,
-    pub ip: String,
-    #[serde(rename = "requestedAt")]
-    pub requested_at: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginErr {
-    Invalid,
-    Ambiguous,
-}
+impl DeviceRepository for DeviceManager {}
 
 pub struct DeviceManager {
     storage_file: PathBuf,
@@ -326,25 +99,6 @@ pub fn verify_password_hash(salt: &str, stored_hash: &str, password: &str) -> (b
 #[allow(dead_code)]
 pub fn hash_password(salt: &str, password: &str) -> String {
     hash_password_legacy(salt, password)
-}
-
-pub fn canonical_pair(a: &str, b: &str) -> (String, String) {
-    let a_up = a.trim().to_uppercase();
-    let b_up = b.trim().to_uppercase();
-    if a_up <= b_up {
-        (a_up, b_up)
-    } else {
-        (b_up, a_up)
-    }
-}
-
-pub fn is_valid_device_id(id: &str) -> bool {
-    let trimmed = id.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 24
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 impl DeviceManager {
@@ -674,7 +428,11 @@ impl DeviceManager {
         if let Some(id) = explicit_id {
             match self.devices.get(&id) {
                 Some(dev) if !dev.password_hash.is_empty() => {
-                    vec![(dev.id.clone(), dev.password_salt.clone(), dev.password_hash.clone())]
+                    vec![(
+                        dev.id.clone(),
+                        dev.password_salt.clone(),
+                        dev.password_hash.clone(),
+                    )]
                 }
                 _ => Vec::new(),
             }
@@ -682,7 +440,13 @@ impl DeviceManager {
             self.devices
                 .values()
                 .filter(|d| !d.password_hash.is_empty())
-                .map(|d| (d.id.clone(), d.password_salt.clone(), d.password_hash.clone()))
+                .map(|d| {
+                    (
+                        d.id.clone(),
+                        d.password_salt.clone(),
+                        d.password_hash.clone(),
+                    )
+                })
                 .collect()
         }
     }
@@ -706,7 +470,11 @@ impl DeviceManager {
             }
         }
         match matches.len() {
-            1 => self.devices.get(&matches[0]).cloned().ok_or(LoginErr::Invalid),
+            1 => self
+                .devices
+                .get(&matches[0])
+                .cloned()
+                .ok_or(LoginErr::Invalid),
             0 => Err(LoginErr::Invalid),
             _ => Err(LoginErr::Ambiguous),
         }
@@ -923,8 +691,7 @@ impl DeviceManager {
     }
 
     pub fn list_all_storage_pending(&self) -> Vec<AllStorageRequest> {
-        let mut list: Vec<AllStorageRequest> =
-            self.all_storage_pending.values().cloned().collect();
+        let mut list: Vec<AllStorageRequest> = self.all_storage_pending.values().cloned().collect();
         list.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
         list
     }

@@ -1,4 +1,4 @@
-use crate::security::generate_token;
+use crate::infrastructure::security::manager::generate_token;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -43,6 +43,8 @@ pub struct ExchangeLog {
     pub category: String,
     pub direction: String,
 }
+
+impl crate::infrastructure::persistence::json_store::ExchangeRepository for ExchangeTracker {}
 
 pub struct ExchangeTracker {
     meta_file: PathBuf,
@@ -96,16 +98,22 @@ impl ExchangeTracker {
     fn save_meta(&self) -> Result<(), String> {
         let data = serde_json::to_string_pretty(&self.file_meta)
             .map_err(|e| format!("Failed to serialize file metadata: {}", e))?;
-        crate::devices::atomic_write(&self.meta_file, data.as_bytes())
-            .map_err(|e| format!("Failed to persist file metadata: {}", e))
+        crate::infrastructure::persistence::json_store::atomic_write(
+            &self.meta_file,
+            data.as_bytes(),
+        )
+        .map_err(|e| format!("Failed to persist file metadata: {}", e))
     }
 
     fn save_exchanges(&self) -> Result<(), String> {
         let list: Vec<&ExchangeLog> = self.exchanges.iter().collect();
         let data = serde_json::to_string_pretty(&list)
             .map_err(|e| format!("Failed to serialize exchange log: {}", e))?;
-        crate::devices::atomic_write(&self.exchanges_file, data.as_bytes())
-            .map_err(|e| format!("Failed to persist exchange log: {}", e))
+        crate::infrastructure::persistence::json_store::atomic_write(
+            &self.exchanges_file,
+            data.as_bytes(),
+        )
+        .map_err(|e| format!("Failed to persist exchange log: {}", e))
     }
 
     #[allow(clippy::too_many_arguments)]
