@@ -349,14 +349,10 @@ export function renderActiveConversation() {
   } else {
     box.innerHTML = state.messages.activeMessages.map((m) => {
       const isMe = m.fromId === myId;
-      return `
-        <div class="chat-bubble ${isMe ? 'me' : 'them'}">
-          <div>${app.linkify(m.text)}</div>
-          <div class="chat-bubble-time">${app.escapeHtml(app.formatLogTimestamp(m.time))}</div>
-        </div>
-      `;
+      return `<div class="chat-bubble ${isMe ? 'me' : 'them'}"><div class="chat-bubble-text">${app.linkify(m.text)}</div><div class="chat-bubble-time">${app.escapeHtml(app.formatLogTimestamp(m.time))}</div></div>`;
     }).join('');
     box.scrollTop = box.scrollHeight;
+    requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
   }
 }
 

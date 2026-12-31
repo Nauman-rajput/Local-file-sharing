@@ -19,6 +19,7 @@ All notable changes to **LocalDrop Rust** are documented in this file.
 ### Windows Packaging & Profile Polish
 - **Embedded Windows `.exe` Icon & Version Metadata:** Added `build.rs` and `resources.rc` to embed multi-size `public/logo.ico` (`256/64/32`) and PE `VERSIONINFO` (`1.1.0.0`, `LocalDrop Rust`) directly into `localdrop.exe`.
 - **Admin Default Profile & UI Polish:** Set clean fresh default display name `"Admin"` with hostname in `device_model`, built-in embedded `logo.png` avatar fallback (`Remove` stores `"none"`), alphanumeric `getInitials()`, and Profile modal scroll reset on tab switch.
+- **Messages / Private Chat UI Fix:** Moved `white-space: pre-wrap` from `.chat-bubble` to `.chat-bubble-text` and removed indented template newlines inside bubbles to eliminate stretched vertical spacing, added `flex-shrink: 0` and clean timestamp styling, consolidated duplicate `.chat-composer textarea` rules, and aligned the Send button to `40px` height.
 
 ### Documentation & Verification
 - Added `docs/ARCHITECTURE.md` (layer map, ES module contract, operational limits, and non-destructive future SQLite migration & rollback guide) and updated `SECURITY.md` with the explicit plain-HTTP/LAN threat model and `LOCALDROP_ADMIN_TOKEN` guidance.
