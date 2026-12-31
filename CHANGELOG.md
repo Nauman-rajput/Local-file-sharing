@@ -12,12 +12,17 @@ All notable changes to **LocalDrop Rust** are documented in this file.
 - **Durable Persistence & Rollback:** `atomic_write()` logs structured JSON errors to stderr; `DeviceManager`, `ExchangeTracker`, `MessagingStore`, `profiles`, and Quick Text notes (`save_notes_durable`) propagate durable write errors, roll back in-memory state, and return `HTTP 500` instead of silent success.
 - **Strict ZIP32 Boundary Validation:** Validates entry count (`65,000`), normalized UTF-8 filename length (`u16::MAX`), individual file size, running local-header + payload + data-descriptor offsets, central directory size, and EOCD total against `u32::MAX` / `MAX_ZIP32_BYTES`, plus runtime growth checks during streaming.
 - **Cookie-Only Auth & Combined Rate Limits:** Removed raw `"token"` from `/api/auth/register` and `/api/auth/login` JSON bodies (sessions delivered strictly via `HttpOnly; SameSite=Strict` `ld_token` cookie). Fixed login erroneously consuming registration rate-limit slots. Added combined `(ip, account)` lockout (`5` attempts) + IP-wide ceiling (`15` attempts) + progressive backoff delays.
+- **Cookie Consent & Persistent Login Sessions:** Added first-time `Accept Cookies` / `Decline (Session Only)` consent modal (`#cookieConsentModal`), a Settings toggle (`Keep Browser Signed In`), and `POST /api/auth/cookie-consent` (`{ accept: bool }`). Accepting stores a 180-day `HttpOnly; SameSite=Strict` `ld_token` cookie backed by SHA-256-hashed sessions in `.localdrop_sessions.json` (survives browser closes, server restarts, and LAN DHCP IP changes; unlocked third-party vaults stay memory-only). Declining keeps a session-only, IP-bound cookie. Fixed `check_access` to preserve the raw cookie token in `CallerIdentity.token` instead of the hashed session token.
 - **Upload Resource Limits & Cleanup:** Enforces global (`64`) and per-device (`16`) concurrent caps, `16 GiB` reserved capacity cap, `64 MiB` per-chunk cap, RAII `DirectUploadGuard` cleanup on disconnect, `f.set_len` error propagation, periodic `16 MiB` disk-reserve checks on direct streams, and startup `*.ldpart` orphan sweeping.
 - **Supervision & Observability:** Supervised chunked-upload janitor with `watch` shutdown channel + `JoinHandle`, `axum::serve(...).with_graceful_shutdown(...)`, structured JSON stderr logging (`log_event`), and atomic operational `Metrics`.
 
+### Windows Packaging & Profile Polish
+- **Embedded Windows `.exe` Icon & Version Metadata:** Added `build.rs` and `resources.rc` to embed multi-size `public/logo.ico` (`256/64/32`) and PE `VERSIONINFO` (`1.1.0.0`, `LocalDrop Rust`) directly into `localdrop.exe`.
+- **Admin Default Profile & UI Polish:** Set clean fresh default display name `"Admin"` with hostname in `device_model`, built-in embedded `logo.png` avatar fallback (`Remove` stores `"none"`), alphanumeric `getInitials()`, and Profile modal scroll reset on tab switch.
+
 ### Documentation & Verification
 - Added `docs/ARCHITECTURE.md` (layer map, ES module contract, operational limits, and non-destructive future SQLite migration & rollback guide) and updated `SECURITY.md` with the explicit plain-HTTP/LAN threat model and `LOCALDROP_ADMIN_TOKEN` guidance.
-- Expanded automated suite to **28/28 passing tests**, **0 clippy warnings**, and verified **38/38 live E2E checks** against the standalone release binary.
+- Expanded automated suite to **30/30 passing tests**, **0 clippy warnings**, and verified **38/38 live E2E checks** against the standalone release binary.
 
 ## [1.0.2] - 2026-12-28
 
