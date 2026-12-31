@@ -36,7 +36,9 @@ export async function refreshAuthGate(extraMsg = '') {
   const auth = await fetch('/api/auth/status').then((r) => r.json());
   if (auth.policy) state.policy = auth.policy;
   state.joinPinRequired = Boolean(auth.joinPinRequired);
+  state.cookiePersistent = Boolean(auth.cookiePersistent);
   syncAuthStorageFlags(auth);
+  app.syncCookieConsentUI();
   state.me = auth.me || null;
   state.unlockedVaults = Array.isArray(auth.unlockedVaults) ? auth.unlockedVaults : [];
   if (auth.blocked) {

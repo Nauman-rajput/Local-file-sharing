@@ -4,6 +4,7 @@ export const state = {
   activeUrl: '',
   me: null,            // { id, name, role, ip }
   joinPinRequired: false,
+  cookiePersistent: false,
   authTab: 'register', // 'register' | 'login'
   scope: 'received',   // 'received' | 'shared' | 'my_received' | 'my_shared' | 'personal' | 'vault' | 'all_storage' | 'user_files'
   activeVaultId: '',   // selected unlocked vault ID when scope === 'vault'

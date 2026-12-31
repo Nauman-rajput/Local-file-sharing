@@ -107,12 +107,18 @@ impl RegisteredDevice {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
+    /// SHA-256 hex digest of the raw `ld_token` cookie (raw token is never persisted to disk).
     pub token: String,
     pub device_id: String,
     pub ip: String,
+    #[serde(skip)]
     pub unlocked_vaults: HashSet<String>,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub expires_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

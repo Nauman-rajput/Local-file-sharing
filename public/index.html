@@ -921,6 +921,13 @@
                 </div>
                 <input type="checkbox" id="setMessageSounds" />
               </label>
+              <label id="setRememberCookiesRow" class="toggle-row hidden">
+                <div>
+                  <strong>Keep Browser Signed In (Cookies)</strong>
+                  <div class="muted small-text">Save login cookie in this browser so you stay signed in automatically (180 days)</div>
+                </div>
+                <input type="checkbox" id="setRememberCookies" />
+              </label>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <button id="btnSaveSettings" type="submit" class="btn btn-primary btn-sm">Save Settings</button>
                 <button id="btnTestSound" type="button" class="btn btn-xs btn-ghost">Test Sound</button>
@@ -1092,6 +1099,28 @@
           <p id="vaultUnlockError" class="error-text hidden" style="margin:0;"></p>
           <button id="btnUnlockVaultSubmit" type="submit" class="btn btn-primary btn-block">Unlock Shared Vault</button>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cookie Consent Modal (Prompted on First Account Sign-Up / Sign-In) -->
+  <div id="cookieConsentModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cookieConsentTitle">
+    <div class="modal-backdrop"></div>
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="cookieConsentTitle">🍪 Save Login Cookies?</h3>
+      </div>
+      <div class="modal-body">
+        <p class="small-text" style="margin-top:0; line-height:1.55;">
+          Accept cookies to save your login securely on this browser so you won't need to sign in again — even after closing your browser or restarting LocalDrop.
+        </p>
+        <p class="muted small-text" style="margin-bottom:16px; line-height:1.5;">
+          If you decline, your login stays active for this browser session only and clears when you close the browser.
+        </p>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <button id="btnCookieAccept" type="button" class="btn btn-primary" style="flex:1; min-width:140px;">Accept Cookies</button>
+          <button id="btnCookieDecline" type="button" class="btn btn-secondary" style="flex:1; min-width:140px;">Decline (Session Only)</button>
+        </div>
       </div>
     </div>
   </div>

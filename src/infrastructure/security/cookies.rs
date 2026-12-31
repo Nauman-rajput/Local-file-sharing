@@ -22,12 +22,23 @@ pub(crate) fn extract_token(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-pub(crate) fn build_session_cookie(token: &str) -> HeaderValue {
-    let cookie = format!(
-        "ld_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400",
-        token
-    );
+pub(crate) const PERSISTENT_COOKIE_MAX_AGE_SECS: u64 = 180 * 24 * 60 * 60; // 180 days
+
+pub(crate) fn build_session_cookie_with_persistence(token: &str, persistent: bool) -> HeaderValue {
+    let cookie = if persistent {
+        format!(
+            "ld_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+            token, PERSISTENT_COOKIE_MAX_AGE_SECS
+        )
+    } else {
+        format!("ld_token={}; Path=/; HttpOnly; SameSite=Strict", token)
+    };
     HeaderValue::from_str(&cookie).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_session_cookie(token: &str) -> HeaderValue {
+    build_session_cookie_with_persistence(token, false)
 }
 
 pub(crate) fn build_clear_cookie() -> HeaderValue {

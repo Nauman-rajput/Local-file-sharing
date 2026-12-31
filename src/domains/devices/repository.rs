@@ -16,8 +16,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 impl DeviceRepository for DeviceManager {}
 
+pub const PERSISTENT_SESSION_MS: u64 = 180 * 24 * 60 * 60 * 1000; // 180 days
+pub const TRANSIENT_SESSION_MS: u64 = 24 * 60 * 60 * 1000; // 24 hours
+
+fn hash_session_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_token.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
 pub struct DeviceManager {
     storage_file: PathBuf,
+    sessions_file: PathBuf,
     admin_default_name: String,
     devices: HashMap<String, RegisteredDevice>,
     sessions: HashMap<String, SessionInfo>,
@@ -122,17 +137,51 @@ impl DeviceManager {
             admin
         });
 
+        let sessions_file = storage_file.with_file_name(".localdrop_sessions.json");
+        let now = now_ms();
+        let mut sessions = HashMap::new();
+        if let Ok(raw) = std::fs::read_to_string(&sessions_file) {
+            if let Ok(list) = serde_json::from_str::<Vec<SessionInfo>>(&raw) {
+                for s in list {
+                    if s.persistent
+                        && s.expires_at > now
+                        && !s.token.is_empty()
+                        && devices.contains_key(&s.device_id)
+                    {
+                        sessions.insert(s.token.clone(), s);
+                    }
+                }
+            }
+        }
+
         Self {
             storage_file,
+            sessions_file,
             admin_default_name,
             devices,
-            sessions: HashMap::new(),
+            sessions,
             admin_unlocked_vaults: HashSet::new(),
             peer_requests: HashMap::new(),
             peer_grants: HashSet::new(),
             all_storage_granted: HashSet::new(),
             all_storage_pending: HashMap::new(),
         }
+    }
+
+    fn save_sessions(&self) -> Result<(), String> {
+        let now = now_ms();
+        let mut list: Vec<&SessionInfo> = self
+            .sessions
+            .values()
+            .filter(|s| {
+                s.persistent && s.expires_at > now && self.devices.contains_key(&s.device_id)
+            })
+            .collect();
+        list.sort_by(|a, b| a.token.cmp(&b.token));
+        let data = serde_json::to_string_pretty(&list)
+            .map_err(|e| format!("Failed to serialize sessions: {}", e))?;
+        atomic_write(&self.sessions_file, data.as_bytes())
+            .map_err(|e| format!("Failed to persist sessions: {}", e))
     }
 
     fn save(&self) -> Result<(), String> {
@@ -366,10 +415,19 @@ impl DeviceManager {
     pub fn revoke_other_sessions(&mut self, device_id: &str, keep_token: &str) -> usize {
         let key = device_id.trim().to_uppercase();
         let before = self.sessions.len();
-        let keep = keep_token.trim();
-        self.sessions
-            .retain(|tok, s| s.device_id != key || tok == keep);
-        before - self.sessions.len()
+        let keep_hash = if keep_token.trim().is_empty() {
+            String::new()
+        } else {
+            hash_session_token(keep_token.trim())
+        };
+        self.sessions.retain(|tok_hash, s| {
+            s.device_id != key || (!keep_hash.is_empty() && tok_hash == &keep_hash)
+        });
+        let removed = before - self.sessions.len();
+        if removed > 0 {
+            let _ = self.save_sessions();
+        }
+        removed
     }
 
     pub fn register_device_with_hash(
@@ -523,21 +581,81 @@ impl DeviceManager {
             .collect()
     }
 
-    pub fn create_session(&mut self, device_id: &str, ip: &str) -> String {
-        let token = generate_token(24);
+    pub fn create_session_with_options(
+        &mut self,
+        device_id: &str,
+        ip: &str,
+        persistent: bool,
+    ) -> Result<String, String> {
+        let raw_token = generate_token(24);
+        let token_hash = hash_session_token(&raw_token);
+        let now = now_ms();
+        let expires_at = if persistent {
+            now.saturating_add(PERSISTENT_SESSION_MS)
+        } else {
+            now.saturating_add(TRANSIENT_SESSION_MS)
+        };
         let info = SessionInfo {
-            token: token.clone(),
+            token: token_hash.clone(),
             device_id: device_id.trim().to_uppercase(),
             ip: ip.to_string(),
             unlocked_vaults: HashSet::new(),
+            persistent,
+            expires_at,
         };
-        self.sessions.insert(token.clone(), info);
-        token
+        self.sessions.insert(token_hash.clone(), info);
+        if persistent {
+            if let Err(e) = self.save_sessions() {
+                self.sessions.remove(&token_hash);
+                return Err(e);
+            }
+        }
+        Ok(raw_token)
     }
 
-    pub fn get_session(&self, token: &str, ip: &str) -> Option<SessionInfo> {
-        let sess = self.sessions.get(token)?;
-        if sess.ip == ip {
+    #[allow(dead_code)]
+    pub fn create_session(&mut self, device_id: &str, ip: &str) -> String {
+        self.create_session_with_options(device_id, ip, false)
+            .unwrap_or_default()
+    }
+
+    pub fn set_session_persistence(
+        &mut self,
+        raw_token: &str,
+        persistent: bool,
+    ) -> Result<bool, String> {
+        let token_hash = hash_session_token(raw_token);
+        let Some(prev) = self.sessions.get(&token_hash).cloned() else {
+            return Ok(false);
+        };
+        let now = now_ms();
+        if let Some(sess) = self.sessions.get_mut(&token_hash) {
+            sess.persistent = persistent;
+            sess.expires_at = if persistent {
+                now.saturating_add(PERSISTENT_SESSION_MS)
+            } else {
+                now.saturating_add(TRANSIENT_SESSION_MS)
+            };
+        }
+        if prev.persistent != persistent || persistent {
+            if let Err(e) = self.save_sessions() {
+                self.sessions.insert(token_hash, prev);
+                return Err(e);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn get_session(&self, raw_token: &str, ip: &str) -> Option<SessionInfo> {
+        let token_hash = hash_session_token(raw_token);
+        let sess = self.sessions.get(&token_hash)?;
+        if sess.expires_at > 0 && now_ms() >= sess.expires_at {
+            return None;
+        }
+        if !self.devices.contains_key(&sess.device_id) {
+            return None;
+        }
+        if sess.persistent || sess.ip == ip {
             Some(sess.clone())
         } else {
             None
@@ -548,8 +666,13 @@ impl DeviceManager {
         self.sessions.len()
     }
 
-    pub fn unlock_vault_for_session(&mut self, token: &str, vault_id: &str) -> Option<Vec<String>> {
-        let sess = self.sessions.get_mut(token)?;
+    pub fn unlock_vault_for_session(
+        &mut self,
+        raw_token: &str,
+        vault_id: &str,
+    ) -> Option<Vec<String>> {
+        let token_hash = hash_session_token(raw_token);
+        let sess = self.sessions.get_mut(&token_hash)?;
         sess.unlocked_vaults.insert(vault_id.trim().to_uppercase());
         let mut list: Vec<String> = sess.unlocked_vaults.iter().cloned().collect();
         list.sort();
@@ -585,8 +708,12 @@ impl DeviceManager {
         }
     }
 
-    pub fn revoke_session(&mut self, token: &str) -> Option<String> {
-        let removed = self.sessions.remove(token)?;
+    pub fn revoke_session(&mut self, raw_token: &str) -> Option<String> {
+        let token_hash = hash_session_token(raw_token);
+        let removed = self.sessions.remove(&token_hash)?;
+        if removed.persistent {
+            let _ = self.save_sessions();
+        }
         let dev_id = removed.device_id;
         let mut set = HashSet::new();
         set.insert(dev_id.clone());
@@ -596,14 +723,21 @@ impl DeviceManager {
 
     pub fn revoke_sessions_for_ip(&mut self, ip: &str) -> Vec<String> {
         let mut affected = HashSet::new();
+        let mut had_persistent = false;
         self.sessions.retain(|_, s| {
             if s.ip == ip {
                 affected.insert(s.device_id.clone());
+                if s.persistent {
+                    had_persistent = true;
+                }
                 false
             } else {
                 true
             }
         });
+        if had_persistent {
+            let _ = self.save_sessions();
+        }
         let list: Vec<String> = affected.iter().cloned().collect();
         self.cleanup_orphaned_peers(affected);
         list
@@ -627,7 +761,11 @@ impl DeviceManager {
             self.devices.insert(key, removed);
             return Err(e);
         }
+        let prev_len = self.sessions.len();
         self.sessions.retain(|_, s| s.device_id != key);
+        if self.sessions.len() != prev_len {
+            let _ = self.save_sessions();
+        }
         for s in self.sessions.values_mut() {
             s.unlocked_vaults.remove(&key);
         }
@@ -641,7 +779,11 @@ impl DeviceManager {
     }
 
     pub fn revoke_all_sessions(&mut self) {
+        let had_any = !self.sessions.is_empty();
         self.sessions.clear();
+        if had_any {
+            let _ = self.save_sessions();
+        }
         self.peer_grants.clear();
         self.peer_requests.clear();
         self.admin_unlocked_vaults.clear();

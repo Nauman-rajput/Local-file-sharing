@@ -66,7 +66,9 @@ export async function init() {
     const auth = await authRes.json();
     if (auth.policy) state.policy = auth.policy;
     state.joinPinRequired = Boolean(auth.joinPinRequired);
+    state.cookiePersistent = Boolean(auth.cookiePersistent);
     syncAuthStorageFlags(auth);
+    app.syncCookieConsentUI();
     state.me = auth.me || null;
     state.unlockedVaults = Array.isArray(auth.unlockedVaults) ? auth.unlockedVaults : [];
 
@@ -475,6 +477,8 @@ export function bindEvents() {
       state.eventSource = null;
     }
     try { localStorage.removeItem(app.notifStorageKey()); } catch (_) {}
+    try { localStorage.removeItem('ld_cookie_consent'); } catch (_) {}
+    state.cookiePersistent = false;
     state.notifications = [];
     state.me = null;
     state.unlockedVaults = [];
@@ -535,6 +539,19 @@ export function bindEvents() {
     }
   });
 
+  // Cookie Consent Modal & Settings Toggle
+  if ($('btnCookieAccept')) {
+    $('btnCookieAccept').addEventListener('click', () => app.submitCookieConsent(true));
+  }
+  if ($('btnCookieDecline')) {
+    $('btnCookieDecline').addEventListener('click', () => app.submitCookieConsent(false));
+  }
+  if ($('setRememberCookies')) {
+    $('setRememberCookies').addEventListener('change', (e) => {
+      app.submitCookieConsent(Boolean(e.target.checked));
+    });
+  }
+
   // Auth Gate 2-Tab Switcher
   $('authGateTabs').querySelectorAll('.auth-tab').forEach((btn) => {
     btn.addEventListener('click', () => app.setAuthTab(btn.dataset.authTab));
@@ -556,10 +573,11 @@ export function bindEvents() {
     const btn = $('btnRegisterSubmit');
     btn.disabled = true;
     try {
+      const savedConsent = app.getSavedCookieConsent();
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, password, joinPin }),
+        body: JSON.stringify({ name, password, joinPin, rememberCookies: savedConsent === 'accepted' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -569,18 +587,21 @@ export function bindEvents() {
       }
       $('regPassword').value = '';
       $('regJoinPin').value = '';
+      state.cookiePersistent = Boolean(data.cookiePersistent);
       if (data.device) {
         state.me = data.device;
         app.toast(`🎉 Your Unique ID: ${data.device.id}`, 'success');
       }
       if (data.approvalRequired) {
         app.showLockScreen('approval');
+        if (!savedConsent) app.openCookieConsentPrompt();
         return;
       }
       app.showAppShell();
       app.updateIdentityUI();
       await loadAll();
       app.connectSSE();
+      if (!savedConsent) app.openCookieConsentPrompt();
     } catch (_) {
       errEl.textContent = 'Connection error';
       errEl.classList.remove('hidden');
@@ -600,10 +621,11 @@ export function bindEvents() {
     const btn = $('btnLoginSubmit');
     btn.disabled = true;
     try {
+      const savedConsent = app.getSavedCookieConsent();
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId, password }),
+        body: JSON.stringify({ deviceId, password, rememberCookies: savedConsent === 'accepted' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -612,18 +634,21 @@ export function bindEvents() {
         return;
       }
       $('loginPassword').value = '';
+      state.cookiePersistent = Boolean(data.cookiePersistent);
       if (data.device) {
         state.me = data.device;
         app.toast(`🔓 Unlocked ${data.device.id} (${data.device.name})`, 'success');
       }
       if (data.approvalRequired) {
         app.showLockScreen('approval');
+        if (!savedConsent) app.openCookieConsentPrompt();
         return;
       }
       app.showAppShell();
       app.updateIdentityUI();
       await loadAll();
       app.connectSSE();
+      if (!savedConsent) app.openCookieConsentPrompt();
     } catch (_) {
       errEl.textContent = 'Connection error';
       errEl.classList.remove('hidden');

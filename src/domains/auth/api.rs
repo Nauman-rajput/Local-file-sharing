@@ -7,7 +7,7 @@ use crate::infrastructure::filesystem::safe_paths::ensure_device_dirs;
 use crate::infrastructure::network::address::{client_ip_str, detect_device_name};
 use crate::infrastructure::realtime::sse::broadcast;
 use crate::infrastructure::security::cookies::{
-    build_clear_cookie, build_session_cookie, extract_token,
+    build_clear_cookie, build_session_cookie_with_persistence, extract_token,
 };
 use crate::infrastructure::security::manager::ct_eq;
 use crate::infrastructure::security::middleware::{
@@ -92,6 +92,11 @@ pub(crate) async fn api_auth_status(
         AccessCheck::AuthRequired => (false, false, false, None, Vec::new(), false, false),
     };
 
+    let cookie_persistent = extract_token(&headers)
+        .and_then(|t| state.device_mgr.read().unwrap().get_session(&t, &ip))
+        .map(|s| s.persistent)
+        .unwrap_or(false);
+
     Json(json!({
         "authorized": authorized,
         "blocked": blocked,
@@ -100,6 +105,7 @@ pub(crate) async fn api_auth_status(
         "pinEnabled": pin_enabled,
         "qrPaired": qr_paired,
         "isLocal": is_local,
+        "cookiePersistent": cookie_persistent,
         "lockoutSeconds": lockout_secs,
         "me": me_json,
         "unlockedVaults": unlocked_vaults,
@@ -115,6 +121,8 @@ pub(crate) struct RegisterReq {
     pub(crate) password: Option<String>,
     #[serde(rename = "joinPin")]
     pub(crate) join_pin: Option<String>,
+    #[serde(rename = "rememberCookies")]
+    pub(crate) remember_cookies: Option<bool>,
 }
 
 pub(crate) async fn api_auth_register(
@@ -220,13 +228,17 @@ pub(crate) async fn api_auth_register(
             Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
 
+    let persistent = body.remember_cookies.unwrap_or(false);
     let (dev, token) = {
         let mut dev_mgr = state.device_mgr.write().unwrap();
         let dev = match dev_mgr.register_device_with_hash(&name, pw_hash, &ip) {
             Ok(d) => d,
             Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
         };
-        let token = dev_mgr.create_session(&dev.id, &ip);
+        let token = match dev_mgr.create_session_with_options(&dev.id, &ip, persistent) {
+            Ok(t) => t,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
         (dev, token)
     };
 
@@ -262,10 +274,13 @@ pub(crate) async fn api_auth_register(
         "ok": true,
         "device": dev_json,
         "approvalRequired": approval_required,
+        "cookiePersistent": persistent,
     }))
     .into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, build_session_cookie(&token));
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        build_session_cookie_with_persistence(&token, persistent),
+    );
     resp
 }
 
@@ -274,6 +289,8 @@ pub(crate) struct LoginReq {
     #[serde(rename = "deviceId")]
     pub(crate) device_id: Option<String>,
     pub(crate) password: Option<String>,
+    #[serde(rename = "rememberCookies")]
+    pub(crate) remember_cookies: Option<bool>,
 }
 
 pub(crate) async fn api_auth_login(
@@ -327,10 +344,14 @@ pub(crate) async fn api_auth_login(
             if dev.role != "admin" {
                 ensure_device_dirs(&state.devices_dir, &dev.id);
             }
+            let persistent = body.remember_cookies.unwrap_or(false);
             let token = {
                 let mut dev_mgr = state.device_mgr.write().unwrap();
                 dev_mgr.touch_device_ip(&dev.id, &ip);
-                dev_mgr.create_session(&dev.id, &ip)
+                match dev_mgr.create_session_with_options(&dev.id, &ip, persistent) {
+                    Ok(t) => t,
+                    Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                }
             };
 
             let approval_required = {
@@ -364,10 +385,13 @@ pub(crate) async fn api_auth_login(
                 "ok": true,
                 "device": dev_json,
                 "approvalRequired": approval_required,
+                "cookiePersistent": persistent,
             }))
             .into_response();
-            resp.headers_mut()
-                .insert(header::SET_COOKIE, build_session_cookie(&token));
+            resp.headers_mut().insert(
+                header::SET_COOKIE,
+                build_session_cookie_with_persistence(&token, persistent),
+            );
             resp
         }
         Err(LoginErr::Ambiguous) => (
@@ -560,6 +584,62 @@ pub(crate) async fn api_auth_logout(
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, build_clear_cookie());
+    resp
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CookieConsentReq {
+    pub(crate) accept: bool,
+}
+
+/// Upgrades or downgrades the caller's active `ld_token` cookie/session based on cookie consent.
+pub(crate) async fn api_auth_cookie_consent(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<CookieConsentReq>,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.is_local {
+        return Json(json!({ "ok": true, "persistent": body.accept })).into_response();
+    }
+    let Some(tok) = caller.token.or_else(|| extract_token(&headers)) else {
+        return json_err(StatusCode::UNAUTHORIZED, "Active session cookie required");
+    };
+    match state
+        .device_mgr
+        .write()
+        .unwrap()
+        .set_session_persistence(&tok, body.accept)
+    {
+        Ok(true) => {}
+        Ok(false) => return json_err(StatusCode::UNAUTHORIZED, "Session not found"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+
+    let detail = if body.accept {
+        format!("{} accepted persistent login cookies", caller.id)
+    } else {
+        format!(
+            "{} declined persistent login cookies (session only)",
+            caller.id
+        )
+    };
+    state
+        .security
+        .write()
+        .unwrap()
+        .log("info", &caller.ip, "cookie_consent", &detail);
+    broadcast(&state, "security", json!({ "audit": true }));
+
+    let mut resp = Json(json!({ "ok": true, "persistent": body.accept })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        build_session_cookie_with_persistence(&tok, body.accept),
+    );
     resp
 }
 

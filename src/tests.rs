@@ -1,6 +1,9 @@
 use crate::app::router::{serve_static, STATIC_ALLOWED_FILES};
 use crate::app::state::{AppState, ConnectedDevice};
-use crate::domains::auth::api::{api_auth_login, api_auth_register, LoginReq, RegisterReq};
+use crate::domains::auth::api::{
+    api_auth_cookie_consent, api_auth_login, api_auth_register, CookieConsentReq, LoginReq,
+    RegisterReq,
+};
 use crate::domains::devices::api::get_device_stats;
 use crate::domains::devices::models::ADMIN_ID;
 use crate::domains::devices::repository::{self as devices, DeviceManager};
@@ -844,6 +847,7 @@ async fn phase1_cookie_only_auth_and_login_rate_limit_decoupled() {
             name: Some("Phone A".to_string()),
             password: Some("pass1234".to_string()),
             join_pin: None,
+            remember_cookies: None,
         }),
     )
     .await;
@@ -877,6 +881,7 @@ async fn phase1_cookie_only_auth_and_login_rate_limit_decoupled() {
             Json(LoginReq {
                 device_id: Some(dev_id.clone()),
                 password: Some("pass1234".to_string()),
+                remember_cookies: None,
             }),
         )
         .await;
@@ -1178,6 +1183,139 @@ async fn admin_default_profile_and_builtin_logo_avatar() {
     )
     .await;
     assert_eq!(removed_resp.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cookie_consent_persistent_session_survives_restart_and_ip_change() {
+    let tmp = temp_test_dir("cookie_consent");
+    let state = make_test_state(&tmp);
+    let remote_ip1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)), 51001);
+    let sessions_file = tmp.join(".localdrop_sessions.json");
+
+    // 1. Register without consent -> session-only cookie (no Max-Age), no sessions file on disk
+    let reg_resp = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(remote_ip1),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            name: Some("Cookie Phone".to_string()),
+            password: Some("cookiepass".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+    let reg_cookie = reg_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(reg_cookie.contains("ld_token="));
+    assert!(reg_cookie.contains("HttpOnly"));
+    assert!(reg_cookie.contains("SameSite=Strict"));
+    assert!(
+        !reg_cookie.contains("Max-Age="),
+        "declined/default cookie must be session-only"
+    );
+    assert!(!sessions_file.exists());
+
+    let raw_tok = reg_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("ld_token=")
+        .unwrap()
+        .to_string();
+    let reg_bytes = axum::body::to_bytes(reg_resp.into_body(), 65536)
+        .await
+        .unwrap();
+    let reg_json: Value = serde_json::from_slice(&reg_bytes).unwrap();
+    let dev_id = reg_json["device"]["id"].as_str().unwrap().to_string();
+
+    // 2. Accept cookies -> persistent Max-Age cookie & hashed token persisted to .localdrop_sessions.json
+    let mut auth_hdrs = HeaderMap::new();
+    auth_hdrs.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("ld_token={}", raw_tok)).unwrap(),
+    );
+    let accept_resp = api_auth_cookie_consent(
+        State(state.clone()),
+        ConnectInfo(remote_ip1),
+        auth_hdrs.clone(),
+        Json(CookieConsentReq { accept: true }),
+    )
+    .await;
+    assert_eq!(accept_resp.status(), StatusCode::OK);
+    let accept_cookie = accept_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(accept_cookie.contains("Max-Age=15552000"));
+    assert!(sessions_file.exists());
+    let disk_raw = std::fs::read_to_string(&sessions_file).unwrap();
+    assert!(
+        !disk_raw.contains(&raw_tok),
+        "raw cookie token must NEVER be stored on disk"
+    );
+
+    // 3. Simulate server restart & DHCP IP change -> persistent session still authenticates!
+    let reloaded = DeviceManager::load(tmp.join(".localdrop_devices.json"), "TestHost".to_string());
+    let sess = reloaded
+        .get_session(&raw_tok, "192.168.1.222")
+        .expect("persistent session must survive restart and LAN IP change");
+    assert_eq!(sess.device_id, dev_id);
+    assert!(sess.persistent);
+
+    // 4. Decline cookies -> downgrades cookie (no Max-Age) and clears from .localdrop_sessions.json
+    let decline_resp = api_auth_cookie_consent(
+        State(state.clone()),
+        ConnectInfo(remote_ip1),
+        auth_hdrs,
+        Json(CookieConsentReq { accept: false }),
+    )
+    .await;
+    assert_eq!(decline_resp.status(), StatusCode::OK);
+    let decline_cookie = decline_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!decline_cookie.contains("Max-Age="));
+
+    let reloaded_after_decline =
+        DeviceManager::load(tmp.join(".localdrop_devices.json"), "TestHost".to_string());
+    assert!(reloaded_after_decline
+        .get_session(&raw_tok, "192.168.1.222")
+        .is_none());
+
+    // 5. Re-accept and then delete device -> purged from .localdrop_sessions.json
+    state
+        .device_mgr
+        .write()
+        .unwrap()
+        .set_session_persistence(&raw_tok, true)
+        .unwrap();
+    state
+        .device_mgr
+        .write()
+        .unwrap()
+        .delete_device(&dev_id)
+        .unwrap();
+    let reloaded_after_del =
+        DeviceManager::load(tmp.join(".localdrop_devices.json"), "TestHost".to_string());
+    assert!(reloaded_after_del
+        .get_session(&raw_tok, "192.168.1.222")
+        .is_none());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

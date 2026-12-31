@@ -137,6 +137,64 @@ export function hideErrorPage() {
   if (el) el.classList.add('hidden');
 }
 
+export function getSavedCookieConsent() {
+  try {
+    const v = localStorage.getItem('ld_cookie_consent');
+    if (v === 'accepted' || v === 'declined') return v;
+  } catch (_) {}
+  return null;
+}
+
+export function syncCookieConsentUI() {
+  const isLocal = Boolean(state.info && state.info.isLocal);
+  const row = $('setRememberCookiesRow');
+  const chk = $('setRememberCookies');
+  if (row) row.classList.toggle('hidden', isLocal);
+  if (chk) chk.checked = Boolean(state.cookiePersistent);
+}
+
+export function openCookieConsentPrompt() {
+  const modal = $('cookieConsentModal');
+  if (modal) modal.classList.remove('hidden');
+}
+
+export async function submitCookieConsent(accept) {
+  const acceptBool = Boolean(accept);
+  const btnA = $('btnCookieAccept');
+  const btnD = $('btnCookieDecline');
+  if (btnA) btnA.disabled = true;
+  if (btnD) btnD.disabled = true;
+  try {
+    const res = await fetch('/api/auth/cookie-consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accept: acceptBool }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      app.toast(data.error || 'Could not update cookie preference', 'error');
+      return false;
+    }
+    state.cookiePersistent = Boolean(data.persistent);
+    try {
+      localStorage.setItem('ld_cookie_consent', acceptBool ? 'accepted' : 'declined');
+    } catch (_) {}
+    syncCookieConsentUI();
+    app.closeModal('cookieConsentModal');
+    if (acceptBool) {
+      app.toast('Cookies saved — you will stay signed in on this browser.', 'success');
+    } else {
+      app.toast('Cookies declined — session-only login active.', 'info');
+    }
+    return true;
+  } catch (_) {
+    app.toast('Connection error while saving cookie preference', 'error');
+    return false;
+  } finally {
+    if (btnA) btnA.disabled = false;
+    if (btnD) btnD.disabled = false;
+  }
+}
 
 Object.assign(app, {
   stopApprovalPoll,
@@ -146,4 +204,8 @@ Object.assign(app, {
   dismissSplashOverlay,
   showErrorPage,
   hideErrorPage,
+  getSavedCookieConsent,
+  syncCookieConsentUI,
+  openCookieConsentPrompt,
+  submitCookieConsent,
 });

@@ -18,6 +18,7 @@ export function applySettingsToUI(settings) {
   }
   if ($('setAutoAcceptContacts')) $('setAutoAcceptContacts').checked = Boolean(settings.autoAcceptContacts);
   if ($('setMessageSounds')) $('setMessageSounds').checked = Boolean(settings.messageSounds);
+  app.syncCookieConsentUI();
   app.updateSoundToggleUI();
 }
 
@@ -52,6 +53,7 @@ export function renderProfileModalFields() {
   const isLocal = Boolean(p.isLocal || (state.info && state.info.isLocal));
   $('profCurrentPwGroup').classList.toggle('hidden', isLocal);
   $('profCurrentPw').required = !isLocal;
+  app.syncCookieConsentUI();
 }
 
 export function setProfileTab(tab) {

@@ -189,7 +189,7 @@ pub(crate) fn check_access(
         role: dev.role,
         ip: ip.clone(),
         is_local: false,
-        token: Some(sess.token),
+        token: Some(token),
         unlocked_vaults: sess.unlocked_vaults,
         has_all_storage,
         all_storage_pending,

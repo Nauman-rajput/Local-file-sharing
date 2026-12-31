@@ -5,8 +5,8 @@ use crate::domains::admin::api::{
     api_security_policy,
 };
 use crate::domains::auth::api::{
-    api_auth_login, api_auth_logout, api_auth_pair, api_auth_register, api_auth_status,
-    api_auth_unlock_vault, api_auth_verify,
+    api_auth_cookie_consent, api_auth_login, api_auth_logout, api_auth_pair, api_auth_register,
+    api_auth_status, api_auth_unlock_vault, api_auth_verify,
 };
 use crate::domains::devices::api::{
     api_peer_request, api_peer_respond, api_peer_revoke, api_peers, api_storage_grant_all,
@@ -352,6 +352,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/unlock-vault", post(api_auth_unlock_vault))
         .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/cookie-consent", post(api_auth_cookie_consent))
         .route("/api/auth/verify", post(api_auth_verify))
         .route("/api/auth/pair", post(api_auth_pair))
         .route("/api/peers", get(api_peers))
