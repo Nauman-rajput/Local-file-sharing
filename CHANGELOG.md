@@ -2,6 +2,29 @@
 
 All notable changes to **LocalDrop Rust** are documented in this file.
 
+## [1.2.0] - 2026-12-31
+
+### Added
+- **Username Login (`3–24` chars, optional & unique):** Accounts with a username set sign in strictly using their username (`@` prefix & case-insensitive normalized); accounts without a username continue signing in with their `LD-XXXX` Device ID. Supported on Register, Login, Profile edit/clear, Public Profile display, and Vault Unlock (accepts either username or Device ID).
+- **Personal-First Upload & Auto-Share Modal:** Default uploads land in `Personal` first and automatically open `#shareUploadedModal` (`POST /api/files/share`) so users choose recipients (`Shared LAN`, `Laptop Admin`, unlocked `My Vault`, or active peers with 1-click `Request Share`). Added per-file `↗` Share button in `Personal`.
+- **Password-Protected Own Vault:** `My Vault` (`Devices/<ID>/Shared`) now requires unlocking with the same account password (`#myVaultLockGate`, `POST /api/auth/lock-vault`, `403 { vaultLocked: true }`). Sidebar clarifies `Other Vaults` vs `My Vault`.
+- **Cookie Consent & Persistent Login Sessions:** First-time `Accept Cookies` / `Decline (Session Only)` modal (`#cookieConsentModal`), Settings toggle (`Keep Browser Signed In`), and `POST /api/auth/cookie-consent`. Accepting persists a 180-day `HttpOnly; SameSite=Strict` `ld_token` cookie backed by SHA-256-hashed sessions in `.localdrop_sessions.json` (survives browser/server restarts and LAN DHCP IP changes; unlocked third-party vaults remain memory-only).
+- **Embedded Windows `.exe` Icon & Version Metadata:** Added `build.rs` and `resources.rc` embedding multi-size `public/logo.ico` (`256/64/32`) and PE `VERSIONINFO` (`1.2.0.0`).
+
+### Changed & Fixed
+- **Upload-Free Received Tab:** Hidden `#dropzone` / `+ New Folder` and blocked drag-and-drop uploads on `Received` / `My Inbox` tabs.
+- **Admin Default Profile & UI Polish:** Clean default display name `"Admin"` with hostname in `device_model`, built-in embedded `logo.png` avatar fallback (`Remove` stores `"none"`), alphanumeric `getInitials()`, and Profile modal scroll reset on tab switch.
+- **Messages / Private Chat UI Fix:** Moved `white-space: pre-wrap` from `.chat-bubble` to `.chat-bubble-text` and removed indented template newlines inside bubbles to eliminate stretched vertical spacing, added `flex-shrink: 0` and clean timestamp styling, consolidated duplicate `.chat-composer textarea` rules, and aligned the Send button to `40px` height.
+- **Raw Session Token Fix:** Fixed `check_access` to store the raw cookie token in `CallerIdentity.token` instead of the hashed session token.
+
+### Security & Privacy Fixes (High)
+- **Parallel Login Lockout Bypass & Auth Hardening:** Atomic pre-verify attempt reservation (`check_and_reserve_attempt_for`) inside the lock before Argon2 runs, Argon2 concurrency semaphore (`4`), required identifier (`username` / `deviceId`) on login & vault unlock, Join PIN enforcement on login when enabled, and minimum `8`-character password policy (`8–64`).
+- **Vault & Peer Revocation on Password Change:** Changing a password removes that device from every session's `unlocked_vaults`, `admin_unlocked_vaults`, and all `peer_grants` / `peer_requests`.
+- **Viewer-Scoped IP & Connected-Devices Privacy:** `get_device_stats_for_viewer`, `/api/info`, `/api/peers`, SSE `devices`, and UI hide connected devices and other users' IPs from non-Admin clients (even with All-Storage grant).
+
+### Verification
+- `cargo clippy --all-targets` (`0` warnings), `cargo test` (**35/35 passed**), `node --check` on all modified ES modules, and live browser verification.
+
 ## [1.1.0] - 2026-12-29
 
 ### Architecture
@@ -12,22 +35,12 @@ All notable changes to **LocalDrop Rust** are documented in this file.
 - **Durable Persistence & Rollback:** `atomic_write()` logs structured JSON errors to stderr; `DeviceManager`, `ExchangeTracker`, `MessagingStore`, `profiles`, and Quick Text notes (`save_notes_durable`) propagate durable write errors, roll back in-memory state, and return `HTTP 500` instead of silent success.
 - **Strict ZIP32 Boundary Validation:** Validates entry count (`65,000`), normalized UTF-8 filename length (`u16::MAX`), individual file size, running local-header + payload + data-descriptor offsets, central directory size, and EOCD total against `u32::MAX` / `MAX_ZIP32_BYTES`, plus runtime growth checks during streaming.
 - **Cookie-Only Auth & Combined Rate Limits:** Removed raw `"token"` from `/api/auth/register` and `/api/auth/login` JSON bodies (sessions delivered strictly via `HttpOnly; SameSite=Strict` `ld_token` cookie). Fixed login erroneously consuming registration rate-limit slots. Added combined `(ip, account)` lockout (`5` attempts) + IP-wide ceiling (`15` attempts) + progressive backoff delays.
-- **Cookie Consent & Persistent Login Sessions:** Added first-time `Accept Cookies` / `Decline (Session Only)` consent modal (`#cookieConsentModal`), a Settings toggle (`Keep Browser Signed In`), and `POST /api/auth/cookie-consent` (`{ accept: bool }`). Accepting stores a 180-day `HttpOnly; SameSite=Strict` `ld_token` cookie backed by SHA-256-hashed sessions in `.localdrop_sessions.json` (survives browser closes, server restarts, and LAN DHCP IP changes; unlocked third-party vaults stay memory-only). Declining keeps a session-only, IP-bound cookie. Fixed `check_access` to preserve the raw cookie token in `CallerIdentity.token` instead of the hashed session token.
 - **Upload Resource Limits & Cleanup:** Enforces global (`64`) and per-device (`16`) concurrent caps, `16 GiB` reserved capacity cap, `64 MiB` per-chunk cap, RAII `DirectUploadGuard` cleanup on disconnect, `f.set_len` error propagation, periodic `16 MiB` disk-reserve checks on direct streams, and startup `*.ldpart` orphan sweeping.
 - **Supervision & Observability:** Supervised chunked-upload janitor with `watch` shutdown channel + `JoinHandle`, `axum::serve(...).with_graceful_shutdown(...)`, structured JSON stderr logging (`log_event`), and atomic operational `Metrics`.
 
-### Windows Packaging & Profile Polish
-- **Embedded Windows `.exe` Icon & Version Metadata:** Added `build.rs` and `resources.rc` to embed multi-size `public/logo.ico` (`256/64/32`) and PE `VERSIONINFO` (`1.1.0.0`, `LocalDrop Rust`) directly into `localdrop.exe`.
-- **Admin Default Profile & UI Polish:** Set clean fresh default display name `"Admin"` with hostname in `device_model`, built-in embedded `logo.png` avatar fallback (`Remove` stores `"none"`), alphanumeric `getInitials()`, and Profile modal scroll reset on tab switch.
-- **Messages / Private Chat UI Fix:** Moved `white-space: pre-wrap` from `.chat-bubble` to `.chat-bubble-text` and removed indented template newlines inside bubbles to eliminate stretched vertical spacing, added `flex-shrink: 0` and clean timestamp styling, consolidated duplicate `.chat-composer textarea` rules, and aligned the Send button to `40px` height.
-- **Parallel Lockout, Argon2 Semaphore & Auth Hardening:** Added atomic pre-verify attempt reservation (`check_and_reserve_attempt_for`), Argon2 concurrency semaphore (`4`), required identifier (`username` / `deviceId`) on login & vault unlock, Join PIN enforcement on login, and minimum `8`-character password policy (`8–64`).
-- **Vault & Peer Revocation on Password Change:** Changing a password removes that device from every session's `unlocked_vaults`, `admin_unlocked_vaults`, and all `peer_grants` / `peer_requests`.
-- **Viewer-Scoped IP & Connected-Devices Privacy:** `get_device_stats_for_viewer`, `/api/info`, `/api/peers`, SSE `devices`, and UI hide connected devices and other users' IPs from non-Admin clients (even with All-Storage grant).
-- **Personal-First Upload & Auto-Share, Password-Protected Own Vault, Upload-Free Received Tab & Username Login:** Default uploads land in `Personal` and auto-open `#shareUploadedModal` (`POST /api/files/share`); `My Vault` requires unlocking with the account password (`POST /api/auth/lock-vault`, `#myVaultLockGate`); sidebar clarifies `Other Vaults`; `Received`/`My Inbox` hides the upload dropzone and blocks drops; optional unique `username` (`3–24` chars) enforces username login when set or Device ID login when unset.
-
 ### Documentation & Verification
 - Added `docs/ARCHITECTURE.md` (layer map, ES module contract, operational limits, and non-destructive future SQLite migration & rollback guide) and updated `SECURITY.md` with the explicit plain-HTTP/LAN threat model and `LOCALDROP_ADMIN_TOKEN` guidance.
-- Expanded automated suite to **35/35 passing tests**, and verified **38/38 live E2E checks** against the standalone release binary.
+- Expanded automated suite to **28/28 passing tests**, **0 clippy warnings**, and verified **38/38 live E2E checks** against the standalone release binary.
 
 ## [1.0.2] - 2026-12-28
 

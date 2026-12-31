@@ -341,6 +341,7 @@ impl DeviceManager {
     }
 
     /// Updates display name / bio / device model / optional username for any device.
+    #[allow(dead_code)]
     pub fn update_profile(
         &mut self,
         device_id: &str,
