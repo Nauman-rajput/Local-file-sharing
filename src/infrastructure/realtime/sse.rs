@@ -1,5 +1,5 @@
 use crate::app::state::{AppState, ConnectedDevice};
-use crate::domains::devices::api::get_device_stats;
+use crate::domains::devices::api::{get_device_stats, get_device_stats_for_viewer};
 use crate::domains::devices::models::ADMIN_ID;
 use crate::infrastructure::security::middleware::enforce_access;
 use axum::{
@@ -24,6 +24,14 @@ pub(crate) fn filter_sse_event(
     viewer_is_admin: bool,
     viewer_all_storage: bool,
 ) -> String {
+    // Connected devices list (and IPs) are strictly Admin-only, even for All-Storage holders.
+    if ev == "devices" {
+        return if viewer_is_admin {
+            data.to_string()
+        } else {
+            r#"{"count":0,"devices":[]}"#.to_string()
+        };
+    }
     if viewer_is_admin || viewer_all_storage {
         return data.to_string();
     }
@@ -131,7 +139,8 @@ pub(crate) async fn api_events(
     };
     state.devices.write().unwrap().insert(id, dev);
     let stats = get_device_stats(&state);
-    broadcast(&state, "devices", stats.clone());
+    broadcast(&state, "devices", stats);
+    let initial_devices = get_device_stats_for_viewer(&state, &viewer_id, viewer_is_admin);
 
     let rx = state.sse_tx.subscribe();
     let guard = DeviceGuard {
@@ -139,7 +148,14 @@ pub(crate) async fn api_events(
         id,
     };
 
-    let stream = async_stream::stream(state.clone(), rx, guard, stats, viewer_id, viewer_is_admin);
+    let stream = async_stream::stream(
+        state.clone(),
+        rx,
+        guard,
+        initial_devices,
+        viewer_id,
+        viewer_is_admin,
+    );
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()

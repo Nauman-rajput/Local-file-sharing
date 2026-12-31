@@ -1,6 +1,7 @@
 use crate::domains::devices::models::{
-    canonical_pair, AllStorageRequest, LoginErr, PeerRequest, PublicDevice, RegisteredDevice,
-    SessionInfo, SettingsPatch, UserSettings, ADMIN_ID,
+    canonical_pair, normalize_username, validate_username, AllStorageRequest, LoginErr,
+    PeerRequest, PublicDevice, RegisteredDevice, SessionInfo, SettingsPatch, UserSettings,
+    ADMIN_ID,
 };
 use crate::infrastructure::persistence::json_store::{atomic_write, DeviceRepository};
 use crate::infrastructure::security::manager::{ct_eq, generate_token};
@@ -18,6 +19,8 @@ impl DeviceRepository for DeviceManager {}
 
 pub const PERSISTENT_SESSION_MS: u64 = 180 * 24 * 60 * 60 * 1000; // 180 days
 pub const TRANSIENT_SESSION_MS: u64 = 24 * 60 * 60 * 1000; // 24 hours
+pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MAX_PASSWORD_LEN: usize = 64;
 
 fn hash_session_token(raw_token: &str) -> String {
     let mut hasher = Sha256::new();
@@ -53,6 +56,7 @@ fn now_ms() -> u64 {
 fn blank_device(id: &str, name: &str, role: &str) -> RegisteredDevice {
     RegisteredDevice {
         id: id.to_string(),
+        username: String::new(),
         name: name.to_string(),
         role: role.to_string(),
         password_salt: String::new(),
@@ -257,21 +261,103 @@ impl DeviceManager {
         let pw_len = password.chars().count();
         if pw_len == 0 {
             self.set_admin_password_hash(None)
-        } else if !(4..=64).contains(&pw_len) {
-            Err("Admin password must be 4 to 64 characters".to_string())
+        } else if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&pw_len) {
+            Err(format!(
+                "Admin password must be {} to {} characters",
+                MIN_PASSWORD_LEN, MAX_PASSWORD_LEN
+            ))
         } else {
             let hash = hash_password_argon2(password)?;
             self.set_admin_password_hash(Some(hash))
         }
     }
 
-    /// Updates display name / bio / device model for any device (fields only when provided).
+    pub fn is_username_taken(&self, normalized: &str, exclude_device_id: Option<&str>) -> bool {
+        if normalized.is_empty() {
+            return false;
+        }
+        let excl = exclude_device_id.map(|s| s.trim().to_uppercase());
+        self.devices.values().any(|d| {
+            if let Some(ref ex) = excl {
+                if &d.id == ex {
+                    return false;
+                }
+            }
+            !d.username.is_empty() && d.username == normalized
+        })
+    }
+
+    /// Resolves a login identifier:
+    /// - If it matches a device's `username`, returns `Ok(Some(device_id))`.
+    /// - If it matches a Device ID with NO username set, returns `Ok(Some(device_id))`.
+    /// - If it matches a Device ID that HAS a username set, returns `Err(LoginErr::UsernameRequired)`.
+    /// - Otherwise returns `Ok(None)`.
+    pub fn resolve_login_identifier(&self, identifier: &str) -> Result<Option<String>, LoginErr> {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let norm_u = normalize_username(trimmed);
+        if !norm_u.is_empty() {
+            if let Some(dev) = self
+                .devices
+                .values()
+                .find(|d| !d.username.is_empty() && d.username == norm_u)
+            {
+                return Ok(Some(dev.id.clone()));
+            }
+        }
+        let id_up = trimmed.to_uppercase();
+        if let Some(dev) = self.devices.get(&id_up) {
+            if !dev.username.is_empty() {
+                return Err(LoginErr::UsernameRequired);
+            }
+            return Ok(Some(dev.id.clone()));
+        }
+        Ok(None)
+    }
+
+    /// Resolves either a username or a Device ID (used for Vault Unlock where both work).
+    pub fn resolve_device_identifier(&self, identifier: &str) -> Option<String> {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let norm_u = normalize_username(trimmed);
+        if !norm_u.is_empty() {
+            if let Some(dev) = self
+                .devices
+                .values()
+                .find(|d| !d.username.is_empty() && d.username == norm_u)
+            {
+                return Some(dev.id.clone());
+            }
+        }
+        let id_up = trimmed.to_uppercase();
+        if self.devices.contains_key(&id_up) {
+            return Some(id_up);
+        }
+        None
+    }
+
+    /// Updates display name / bio / device model / optional username for any device.
     pub fn update_profile(
         &mut self,
         device_id: &str,
         name: Option<&str>,
         bio: Option<&str>,
         device_model: Option<&str>,
+    ) -> Result<RegisteredDevice, String> {
+        self.update_profile_with_username(device_id, name, bio, device_model, None)
+    }
+
+    pub fn update_profile_with_username(
+        &mut self,
+        device_id: &str,
+        name: Option<&str>,
+        bio: Option<&str>,
+        device_model: Option<&str>,
+        username: Option<&str>,
     ) -> Result<RegisteredDevice, String> {
         let key = device_id.trim().to_uppercase();
         if let Some(n) = name {
@@ -290,6 +376,17 @@ impl DeviceManager {
                 return Err("Device model must be 60 characters or fewer".to_string());
             }
         }
+        let next_username = if key == ADMIN_ID {
+            None
+        } else if let Some(raw_u) = username {
+            let norm = validate_username(raw_u)?;
+            if !norm.is_empty() && self.is_username_taken(&norm, Some(&key)) {
+                return Err("Username is already taken".to_string());
+            }
+            Some(norm)
+        } else {
+            None
+        };
 
         let prev = self.devices.get(&key).cloned().ok_or("Device not found")?;
         let entry = self.devices.get_mut(&key).ok_or("Device not found")?;
@@ -301,6 +398,9 @@ impl DeviceManager {
         }
         if let Some(m) = device_model {
             entry.device_model = m.trim().to_string();
+        }
+        if let Some(u) = next_username {
+            entry.username = u;
         }
         entry.updated_at = now_ms();
         let cloned = entry.clone();
@@ -334,8 +434,11 @@ impl DeviceManager {
     #[allow(dead_code)]
     pub fn set_password_direct(&mut self, device_id: &str, password: &str) -> Result<(), String> {
         let pw_len = password.chars().count();
-        if !(4..=64).contains(&pw_len) {
-            return Err("Password must be 4 to 64 characters".to_string());
+        if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&pw_len) {
+            return Err(format!(
+                "Password must be {} to {} characters",
+                MIN_PASSWORD_LEN, MAX_PASSWORD_LEN
+            ));
         }
         let hash = hash_password_argon2(password)?;
         self.apply_password_hash(device_id, hash)
@@ -351,8 +454,11 @@ impl DeviceManager {
     ) -> Result<(), String> {
         let key = device_id.trim().to_uppercase();
         let next_len = next.chars().count();
-        if !(4..=64).contains(&next_len) {
-            return Err("New password must be 4 to 64 characters".to_string());
+        if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&next_len) {
+            return Err(format!(
+                "New password must be {} to {} characters",
+                MIN_PASSWORD_LEN, MAX_PASSWORD_LEN
+            ));
         }
         {
             let dev = self.devices.get(&key).ok_or("Device not found")?;
@@ -430,20 +536,53 @@ impl DeviceManager {
         removed
     }
 
-    pub fn register_device_with_hash(
+    /// Revokes every vault unlock (in all sessions and admin) and peer grant involving `device_id`.
+    /// Returns `(revoked_vault_unlocks, revoked_peer_grants)`.
+    pub fn revoke_vault_and_peer_access(&mut self, device_id: &str) -> (usize, usize) {
+        let key = device_id.trim().to_uppercase();
+        let mut vault_unlocks_removed = 0usize;
+        for s in self.sessions.values_mut() {
+            if s.unlocked_vaults.remove(&key) {
+                vault_unlocks_removed += 1;
+            }
+        }
+        if self.admin_unlocked_vaults.remove(&key) {
+            vault_unlocks_removed += 1;
+        }
+        let before_grants = self.peer_grants.len();
+        self.peer_grants.retain(|(a, b)| a != &key && b != &key);
+        let peer_grants_removed = before_grants.saturating_sub(self.peer_grants.len());
+        self.peer_requests
+            .retain(|(from, target), _| from != &key && target != &key);
+        (vault_unlocks_removed, peer_grants_removed)
+    }
+
+    pub fn register_device_with_hash_and_username(
         &mut self,
         name: &str,
         password_hash: String,
         ip: &str,
+        username: Option<&str>,
     ) -> Result<RegisteredDevice, String> {
         let trimmed_name = name.trim();
         let name_len = trimmed_name.chars().count();
         if !(1..=40).contains(&name_len) {
             return Err("Device name must be 1 to 40 characters".to_string());
         }
+        let norm_username = match username {
+            Some(raw) => {
+                let u = validate_username(raw)?;
+                if !u.is_empty() && self.is_username_taken(&u, None) {
+                    return Err("Username is already taken".to_string());
+                }
+                u
+            }
+            None => String::new(),
+        };
 
         let id = self.generate_unique_id();
         let mut dev = blank_device(&id, trimmed_name, "device");
+        dev.username = norm_username;
         dev.password_salt.clear();
         dev.password_hash = password_hash;
         dev.last_ip = ip.to_string();
@@ -453,6 +592,16 @@ impl DeviceManager {
             return Err(e);
         }
         Ok(dev)
+    }
+
+    #[allow(dead_code)]
+    pub fn register_device_with_hash(
+        &mut self,
+        name: &str,
+        password_hash: String,
+        ip: &str,
+    ) -> Result<RegisteredDevice, String> {
+        self.register_device_with_hash_and_username(name, password_hash, ip, None)
     }
 
     #[allow(dead_code)]
@@ -468,8 +617,11 @@ impl DeviceManager {
             return Err("Device name must be 1 to 40 characters".to_string());
         }
         let pw_len = password.chars().count();
-        if !(4..=64).contains(&pw_len) {
-            return Err("Device password must be 4 to 64 characters".to_string());
+        if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&pw_len) {
+            return Err(format!(
+                "Device password must be {} to {} characters",
+                MIN_PASSWORD_LEN, MAX_PASSWORD_LEN
+            ));
         }
         let hash = hash_password_argon2(password)?;
         self.register_device_with_hash(trimmed_name, hash, ip)
@@ -477,38 +629,28 @@ impl DeviceManager {
 
     /// Snapshot of `(device_id, salt, password_hash)` candidates so callers can run Argon2id
     /// verification inside `spawn_blocking` without holding any `RwLock`.
+    /// Explicit `device_id` is required so a single password guess never probes every account.
     pub fn credential_candidates(
         &self,
         device_id_opt: Option<&str>,
     ) -> Vec<(String, String, String)> {
-        let explicit_id = device_id_opt
+        let Some(id) = device_id_opt
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_uppercase());
+            .map(|s| s.to_uppercase())
+        else {
+            return Vec::new();
+        };
 
-        if let Some(id) = explicit_id {
-            match self.devices.get(&id) {
-                Some(dev) if !dev.password_hash.is_empty() => {
-                    vec![(
-                        dev.id.clone(),
-                        dev.password_salt.clone(),
-                        dev.password_hash.clone(),
-                    )]
-                }
-                _ => Vec::new(),
+        match self.devices.get(&id) {
+            Some(dev) if !dev.password_hash.is_empty() => {
+                vec![(
+                    dev.id.clone(),
+                    dev.password_salt.clone(),
+                    dev.password_hash.clone(),
+                )]
             }
-        } else {
-            self.devices
-                .values()
-                .filter(|d| !d.password_hash.is_empty())
-                .map(|d| {
-                    (
-                        d.id.clone(),
-                        d.password_salt.clone(),
-                        d.password_hash.clone(),
-                    )
-                })
-                .collect()
+            _ => Vec::new(),
         }
     }
 
@@ -682,6 +824,27 @@ impl DeviceManager {
     pub fn unlock_vault_for_admin(&mut self, vault_id: &str) -> Vec<String> {
         self.admin_unlocked_vaults
             .insert(vault_id.trim().to_uppercase());
+        let mut list: Vec<String> = self.admin_unlocked_vaults.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    pub fn lock_vault_for_session(
+        &mut self,
+        raw_token: &str,
+        vault_id: &str,
+    ) -> Option<Vec<String>> {
+        let token_hash = hash_session_token(raw_token);
+        let sess = self.sessions.get_mut(&token_hash)?;
+        sess.unlocked_vaults.remove(&vault_id.trim().to_uppercase());
+        let mut list: Vec<String> = sess.unlocked_vaults.iter().cloned().collect();
+        list.sort();
+        Some(list)
+    }
+
+    pub fn lock_vault_for_admin(&mut self, vault_id: &str) -> Vec<String> {
+        self.admin_unlocked_vaults
+            .remove(&vault_id.trim().to_uppercase());
         let mut list: Vec<String> = self.admin_unlocked_vaults.iter().cloned().collect();
         list.sort();
         list

@@ -92,6 +92,12 @@ export function showLockScreen(mode = 'auth', extraMsg = '') {
     const joinPinInput = $('regJoinPin');
     joinPinGroup.classList.toggle('hidden', !state.joinPinRequired);
     joinPinInput.required = Boolean(state.joinPinRequired);
+    const loginPinGroup = $('loginJoinPinGroup');
+    const loginPinInput = $('loginJoinPin');
+    if (loginPinGroup && loginPinInput) {
+      loginPinGroup.classList.toggle('hidden', !state.joinPinRequired);
+      loginPinInput.required = Boolean(state.joinPinRequired);
+    }
     if (!$('regDeviceName').value.trim()) {
       $('regDeviceName').value = app.guessDefaultDeviceName();
     }

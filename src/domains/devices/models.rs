@@ -46,6 +46,8 @@ pub struct SettingsPatch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisteredDevice {
     pub id: String,
+    #[serde(default)]
+    pub username: String,
     pub name: String,
     pub role: String, // "admin" | "device"
     pub password_salt: String,
@@ -67,6 +69,7 @@ pub struct RegisteredDevice {
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicDevice {
     pub id: String,
+    pub username: String,
     pub name: String,
     pub role: String,
     #[serde(rename = "createdAt")]
@@ -95,6 +98,7 @@ impl RegisteredDevice {
     pub fn to_public(&self) -> PublicDevice {
         PublicDevice {
             id: self.id.clone(),
+            username: self.username.clone(),
             name: self.name.clone(),
             role: self.role.clone(),
             created_at: self.created_at,
@@ -150,6 +154,44 @@ pub struct AllStorageRequest {
 pub enum LoginErr {
     Invalid,
     Ambiguous,
+    UsernameRequired,
+}
+
+/// Trims whitespace, removes optional leading `@`, and lowercases a username.
+pub fn normalize_username(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+/// Validates and normalizes an optional username. Empty normalized input clears/unsets it.
+pub fn validate_username(raw: &str) -> Result<String, String> {
+    let norm = normalize_username(raw);
+    if norm.is_empty() {
+        return Ok(String::new());
+    }
+    let len = norm.len();
+    if !(3..=24).contains(&len) {
+        return Err("Username must be 3 to 24 characters".to_string());
+    }
+    let mut chars = norm.chars();
+    let first = chars.next().unwrap_or(' ');
+    if !first.is_ascii_alphanumeric() {
+        return Err("Username must start with a letter or number".to_string());
+    }
+    if !norm
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err("Username can only contain letters, numbers, '_', '.', and '-'".to_string());
+    }
+    if norm == "admin" {
+        return Err("Username 'admin' is reserved".to_string());
+    }
+    if let Some(rest) = norm.strip_prefix("ld-") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Username cannot match a Device ID (LD-XXXX)".to_string());
+        }
+    }
+    Ok(norm)
 }
 
 pub fn canonical_pair(a: &str, b: &str) -> (String, String) {

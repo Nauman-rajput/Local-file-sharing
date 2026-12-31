@@ -39,6 +39,7 @@ pub(crate) fn is_admin_request(state: &AppState, addr: &SocketAddr, headers: &He
 
 pub(crate) struct CallerIdentity {
     pub(crate) id: String,
+    pub(crate) username: String,
     pub(crate) name: String,
     pub(crate) role: String,
     pub(crate) ip: String,
@@ -53,6 +54,7 @@ impl CallerIdentity {
     pub(crate) fn me_json(&self) -> Value {
         json!({
             "id": self.id,
+            "username": self.username,
             "name": self.name,
             "role": self.role,
             "ip": self.ip,
@@ -144,6 +146,7 @@ pub(crate) fn check_access(
         let unlocked = dev_mgr.admin_unlocked_vaults();
         return AccessCheck::Allowed(CallerIdentity {
             id: ADMIN_ID.to_string(),
+            username: String::new(),
             name: admin.name,
             role: "admin".to_string(),
             ip: "127.0.0.1".to_string(),
@@ -185,6 +188,7 @@ pub(crate) fn check_access(
 
     let ident = CallerIdentity {
         id: dev.id,
+        username: dev.username,
         name: dev.name,
         role: dev.role,
         ip: ip.clone(),
@@ -414,8 +418,18 @@ pub(crate) fn enforce_device_path_permission(
         if kind.eq_ignore_ascii_case("Shared") {
             return match op {
                 PathOp::Read => {
-                    if is_owner || has_all_storage || is_unlocked || has_grant {
+                    if is_unlocked || has_all_storage || has_grant {
                         Ok(())
+                    } else if is_owner {
+                        Err((
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": "Your vault is locked. Enter your account password to unlock it.",
+                                "vaultLocked": true,
+                                "vaultId": owner_id,
+                            })),
+                        )
+                            .into_response())
                     } else {
                         Err(json_err(
                             StatusCode::FORBIDDEN,
@@ -430,7 +444,19 @@ pub(crate) fn enforce_device_path_permission(
                             "Read-Only LAN mode is enabled on the laptop host",
                         ))
                     } else if is_owner {
-                        Ok(())
+                        if is_unlocked {
+                            Ok(())
+                        } else {
+                            Err((
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "error": "Your vault is locked. Enter your account password to unlock it.",
+                                    "vaultLocked": true,
+                                    "vaultId": owner_id,
+                                })),
+                            )
+                                .into_response())
+                        }
                     } else {
                         Err(json_err(
                             StatusCode::FORBIDDEN,

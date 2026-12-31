@@ -430,10 +430,14 @@ pub(crate) fn compute_upload_destination(
             }
         }
         _ => {
-            if caller.is_local {
-                (state.shared_dir.clone(), "Shared".to_string())
+            if caller.is_local || caller.id == ADMIN_ID {
+                (state.personal_dir.clone(), "Personal".to_string())
             } else {
-                (state.received_dir.clone(), "Received".to_string())
+                ensure_device_dirs(&state.devices_dir, &caller.id);
+                (
+                    state.devices_dir.join(&caller.id).join("Personal"),
+                    format!("Devices/{}/Personal", caller.id),
+                )
             }
         }
     };

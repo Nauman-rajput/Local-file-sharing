@@ -28,6 +28,7 @@ export async function loadProfile() {
     state.profile = p;
     if (state.me && state.me.id === p.id) {
       state.me.name = p.name;
+      state.me.username = p.username || '';
     }
     if (p.settings) {
       state.settings = Object.assign({}, state.settings, p.settings);
@@ -46,11 +47,22 @@ export function renderProfileModalFields() {
     prev.outerHTML = app.renderAvatarHtml(p.id, p.name, Boolean(p.hasAvatar), 'avatar-lg', 'profAvatarPreview');
   }
   $('profDeviceId').textContent = p.id;
+  const uPill = $('profUsernamePill');
+  if (uPill) {
+    if (p.username) {
+      uPill.textContent = `@${p.username}`;
+      uPill.classList.remove('hidden');
+    } else {
+      uPill.classList.add('hidden');
+    }
+  }
   $('profName').value = p.name || '';
+  if ($('profUsername')) $('profUsername').value = p.username || '';
   $('profBio').value = p.bio || '';
   $('profDeviceModel').value = p.deviceModel || '';
   $('btnProfRemoveAvatar').classList.toggle('hidden', !p.hasAvatar);
   const isLocal = Boolean(p.isLocal || (state.info && state.info.isLocal));
+  if ($('profUsernameGroup')) $('profUsernameGroup').classList.toggle('hidden', isLocal);
   $('profCurrentPwGroup').classList.toggle('hidden', isLocal);
   $('profCurrentPw').required = !isLocal;
   app.syncCookieConsentUI();
@@ -168,6 +180,15 @@ export async function openUserProfile(id) {
       av.outerHTML = app.renderAvatarHtml(p.id, p.name, Boolean(p.hasAvatar), 'avatar-lg', 'pubProfAvatar');
     }
     $('pubProfName').textContent = p.name || p.id;
+    const pubU = $('pubProfUsername');
+    if (pubU) {
+      if (p.username) {
+        pubU.textContent = `@${p.username}`;
+        pubU.classList.remove('hidden');
+      } else {
+        pubU.classList.add('hidden');
+      }
+    }
     $('pubProfId').textContent = p.id;
     $('pubProfOnline').innerHTML = p.online
       ? '<span class="status-dot online"></span>Online'

@@ -38,6 +38,7 @@ pub(crate) struct AppState {
     pub(crate) upload_tracker: Arc<RwLock<ActiveUploadTracker>>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) stats_cache: Arc<RwLock<Option<(Instant, StorageSummary)>>>,
+    pub(crate) argon2_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Clone, Serialize)]

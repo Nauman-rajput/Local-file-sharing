@@ -216,7 +216,7 @@ export function bindEvents() {
     if (e.key === 'Escape') {
       app.setNotifDropdownOpen(false);
       app.closeSidebar();
-      ['qrModal', 'profileModal', 'userProfileModal', 'previewModal', 'unlockVaultModal'].forEach(app.closeModal);
+      ['qrModal', 'profileModal', 'userProfileModal', 'previewModal', 'unlockVaultModal', 'shareUploadedModal'].forEach(app.closeModal);
     }
   });
 
@@ -331,6 +331,7 @@ export function bindEvents() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: $('profName').value.trim(),
+          username: $('profUsername') ? $('profUsername').value.trim() : undefined,
           bio: $('profBio').value.trim(),
           deviceModel: $('profDeviceModel').value.trim(),
         }),
@@ -351,8 +352,8 @@ export function bindEvents() {
     const currentPassword = $('profCurrentPw').value;
     const newPassword = $('profNewPw').value;
     const confirmPassword = $('profConfirmPw').value;
-    if (newPassword.length < 4) {
-      errEl.textContent = 'New password must be at least 4 characters.';
+    if (newPassword.length < 8) {
+      errEl.textContent = 'New password must be at least 8 characters.';
       errEl.classList.remove('hidden');
       return;
     }
@@ -497,8 +498,13 @@ export function bindEvents() {
     e.preventDefault();
     const errEl = $('vaultUnlockError');
     errEl.classList.add('hidden');
-    const deviceId = $('vaultUnlockId').value.trim().toUpperCase();
+    const deviceId = $('vaultUnlockId').value.trim();
     const password = $('vaultUnlockPassword').value;
+    if (!deviceId) {
+      errEl.textContent = 'Username or Device ID is required.';
+      errEl.classList.remove('hidden');
+      return;
+    }
     if (!password) return;
     const btn = $('btnUnlockVaultSubmit');
     btn.disabled = true;
@@ -506,7 +512,7 @@ export function bindEvents() {
       const res = await fetch('/api/auth/unlock-vault', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId, password }),
+        body: JSON.stringify({ identifier: deviceId, deviceId, password }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -528,7 +534,10 @@ export function bindEvents() {
       const label = data.unlockedName ? `${data.unlockedId} (${data.unlockedName})` : data.unlockedId;
       app.toast(`🔓 Unlocked ${label} Vault!`, 'success');
       await app.loadPeers();
-      if (data.unlockedId) {
+      const myId = state.me && state.me.id ? state.me.id : '';
+      if (data.unlockedId === myId) {
+        app.switchMainTab('my_shared');
+      } else if (data.unlockedId) {
         app.openVaultTab(data.unlockedId);
       }
     } catch (_) {
@@ -538,6 +547,81 @@ export function bindEvents() {
       btn.disabled = false;
     }
   });
+
+  // Own Vault Inline Unlock / Lock (uses account password)
+  if ($('myVaultUnlockForm')) {
+    $('myVaultUnlockForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = $('myVaultUnlockError');
+      if (errEl) errEl.classList.add('hidden');
+      const myId = state.me && state.me.id ? state.me.id : '';
+      const password = $('myVaultPasswordInput').value;
+      if (!myId || !password) return;
+      const btn = $('btnMyVaultUnlockSubmit');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/unlock-vault', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId: myId, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (errEl) {
+            errEl.textContent = data.error || 'Incorrect account password';
+            errEl.classList.remove('hidden');
+          }
+          return;
+        }
+        $('myVaultPasswordInput').value = '';
+        state.unlockedVaults = Array.isArray(data.unlockedVaults) ? data.unlockedVaults : state.unlockedVaults;
+        app.toast('🔓 Your Vault is unlocked', 'success');
+        app.renderUnlockedVaultTabs();
+        app.renderUploadTargetOptions();
+        app.syncFilePanelVisibility();
+        await app.loadFiles('');
+      } catch (_) {
+        if (errEl) {
+          errEl.textContent = 'Connection error';
+          errEl.classList.remove('hidden');
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+  if ($('btnLockMyVault')) {
+    $('btnLockMyVault').addEventListener('click', async () => {
+      const myId = state.me && state.me.id ? state.me.id : '';
+      if (!myId) return;
+      try {
+        const data = await app.apiFetch('/api/auth/lock-vault', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId: myId }),
+        });
+        state.unlockedVaults = Array.isArray(data.unlockedVaults) ? data.unlockedVaults : [];
+        app.toast('🔒 Your Vault is now locked', 'info');
+        app.renderUnlockedVaultTabs();
+        app.renderUploadTargetOptions();
+        app.syncFilePanelVisibility();
+      } catch (err) {
+        app.toast(err.message || 'Could not lock vault', 'error');
+      }
+    });
+  }
+
+  // Share Uploaded Files Modal Actions
+  if ($('btnShareConfirm')) {
+    $('btnShareConfirm').addEventListener('click', () => app.submitShareUploadedModal());
+  }
+  if ($('btnShareSkip')) {
+    $('btnShareSkip').addEventListener('click', () => {
+      state.shareModalPaths = [];
+      state.shareModalFileNames = [];
+      app.closeModal('shareUploadedModal');
+    });
+  }
 
   // Cookie Consent Modal & Settings Toggle
   if ($('btnCookieAccept')) {
@@ -563,10 +647,11 @@ export function bindEvents() {
     const errEl = $('pinVerifyError');
     errEl.classList.add('hidden');
     const name = $('regDeviceName').value.trim() || app.guessDefaultDeviceName();
+    const username = $('regUsername') ? $('regUsername').value.trim() : '';
     const password = $('regPassword').value;
     const joinPin = $('regJoinPin').value.trim();
-    if (password.length < 4) {
-      errEl.textContent = 'Password must be at least 4 characters.';
+    if (password.length < 8) {
+      errEl.textContent = 'Password must be at least 8 characters.';
       errEl.classList.remove('hidden');
       return;
     }
@@ -577,7 +662,7 @@ export function bindEvents() {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, password, joinPin, rememberCookies: savedConsent === 'accepted' }),
+        body: JSON.stringify({ name, username, password, joinPin, rememberCookies: savedConsent === 'accepted' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -585,12 +670,14 @@ export function bindEvents() {
         errEl.classList.remove('hidden');
         return;
       }
+      if ($('regUsername')) $('regUsername').value = '';
       $('regPassword').value = '';
       $('regJoinPin').value = '';
       state.cookiePersistent = Boolean(data.cookiePersistent);
       if (data.device) {
         state.me = data.device;
-        app.toast(`🎉 Your Unique ID: ${data.device.id}`, 'success');
+        const welcomeTag = data.device.username ? `@${data.device.username} (${data.device.id})` : data.device.id;
+        app.toast(`🎉 Created: ${welcomeTag}`, 'success');
       }
       if (data.approvalRequired) {
         app.showLockScreen('approval');
@@ -615,8 +702,14 @@ export function bindEvents() {
     e.preventDefault();
     const errEl = $('pinVerifyError');
     errEl.classList.add('hidden');
-    const deviceId = $('loginDeviceId').value.trim().toUpperCase();
+    const identifier = $('loginDeviceId').value.trim();
     const password = $('loginPassword').value;
+    const joinPin = $('loginJoinPin') ? $('loginJoinPin').value.trim() : '';
+    if (!identifier) {
+      errEl.textContent = 'Username or Device ID is required.';
+      errEl.classList.remove('hidden');
+      return;
+    }
     if (!password) return;
     const btn = $('btnLoginSubmit');
     btn.disabled = true;
@@ -625,7 +718,7 @@ export function bindEvents() {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId, password, rememberCookies: savedConsent === 'accepted' }),
+        body: JSON.stringify({ identifier, deviceId: identifier, password, joinPin, rememberCookies: savedConsent === 'accepted' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -862,9 +955,15 @@ export function bindEvents() {
   });
 
   // Global Drag & Drop
+  const isDropBlocked = () => (
+    state.activeTab === 'received' ||
+    state.activeTab === 'my_received' ||
+    (state.activeTab !== 'home' && (state.scope === 'received' || state.scope === 'my_received'))
+  );
   let dragCounter = 0;
   window.addEventListener('dragenter', (e) => {
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    if (isDropBlocked()) return;
     e.preventDefault();
     dragCounter++;
     $('dragOverlay').classList.remove('hidden');
@@ -872,6 +971,7 @@ export function bindEvents() {
   });
   window.addEventListener('dragover', (e) => {
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    if (isDropBlocked()) return;
     e.preventDefault();
   });
   window.addEventListener('dragleave', () => {
@@ -886,6 +986,10 @@ export function bindEvents() {
     dragCounter = 0;
     $('dragOverlay').classList.add('hidden');
     $('dropzone').classList.remove('dragover');
+    if (isDropBlocked()) {
+      app.toast('Switch to Personal tab to upload files.', 'info');
+      return;
+    }
     if (!e.dataTransfer) return;
     const extracted = await app.extractDroppedItems(e.dataTransfer);
     if (extracted.length > 0) {

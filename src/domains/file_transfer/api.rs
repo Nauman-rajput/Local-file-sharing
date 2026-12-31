@@ -3,7 +3,8 @@ use crate::domains::devices::models::{is_valid_device_id, ADMIN_ID};
 use crate::domains::file_transfer::download::PathsReq;
 use crate::domains::file_transfer::exchange::ExchangeTracker;
 use crate::infrastructure::filesystem::safe_paths::{
-    ensure_device_dirs, parse_owner_and_section, resolve_scoped_path,
+    check_host_disk_reserve, ensure_device_dirs, get_unique_path_sync, parse_owner_and_section,
+    resolve_scoped_path,
 };
 use crate::infrastructure::observability::logging::log_event;
 use crate::infrastructure::persistence::json_store::{atomic_write, NoteRepository};
@@ -1189,6 +1190,321 @@ pub(crate) async fn api_delete(
         json!({ "action": "delete", "count": deleted }),
     );
     Json(json!({ "ok": true, "deleted": deleted })).into_response()
+}
+
+// ---------- Share Files from Personal (or any readable scope) ----------
+#[derive(Deserialize)]
+pub(crate) struct ShareFilesReq {
+    pub(crate) paths: Vec<String>,
+    pub(crate) targets: Vec<String>,
+}
+
+pub(crate) async fn api_share_files(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<ShareFilesReq>,
+) -> Response {
+    let caller = match enforce_access(&state, &addr, &headers) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = enforce_lan_write(&state, &addr, &headers) {
+        return resp;
+    }
+    if body.paths.is_empty() || body.targets.is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Select at least one file and one share target",
+        );
+    }
+
+    // Validate all source files upfront
+    let mut sources: Vec<(PathBuf, String, u64)> = Vec::new();
+    for raw_p in &body.paths {
+        let resolved = match resolve_scoped_path(&state, raw_p) {
+            Ok(v) => v,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+        };
+        if let Err(resp) = enforce_device_path_permission(
+            &state,
+            &caller.id,
+            caller.is_local,
+            caller.has_all_storage,
+            &caller.unlocked_vaults,
+            &resolved.api_rel,
+            PathOp::Read,
+        ) {
+            return resp;
+        }
+        let Ok(meta) = fs::metadata(&resolved.abs_path).await else {
+            return json_err(StatusCode::NOT_FOUND, "Source file not found");
+        };
+        if !meta.is_file() {
+            return json_err(StatusCode::BAD_REQUEST, "Only files can be shared");
+        }
+        let fname = resolved
+            .abs_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        sources.push((resolved.abs_path, fname, meta.len()));
+    }
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut errors: Vec<(StatusCode, String)> = Vec::new();
+    let mut shared_count = 0usize;
+
+    for raw_target in &body.targets {
+        let t = raw_target.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let t_lower = t.to_lowercase();
+        type ShareDest = (PathBuf, String, Option<String>, String, String, String);
+        let dest_info: Result<ShareDest, (StatusCode, String)> =
+            if t_lower == "shared" {
+                Ok((
+                    state.shared_dir.clone(),
+                    "Shared".to_string(),
+                    None,
+                    "SHARED".to_string(),
+                    "Shared LAN".to_string(),
+                    "shared_lan".to_string(),
+                ))
+            } else if t_lower == "my_shared" {
+                if caller.is_local || caller.id == ADMIN_ID {
+                    Ok((
+                        state.shared_dir.clone(),
+                        "Shared".to_string(),
+                        None,
+                        "SHARED".to_string(),
+                        "Shared LAN".to_string(),
+                        "shared_lan".to_string(),
+                    ))
+                } else {
+                    Ok((
+                        state.devices_dir.join(&caller.id).join("Shared"),
+                        format!("Devices/{}/Shared", caller.id),
+                        None,
+                        "VAULT".to_string(),
+                        format!("{} Vault", caller.name),
+                        "vault_upload".to_string(),
+                    ))
+                }
+            } else if let Some(peer_raw) = t_lower.strip_prefix("peer:") {
+                let tid = peer_raw.trim().to_uppercase();
+                if tid == ADMIN_ID {
+                    Ok((
+                        state.received_dir.clone(),
+                        "Received".to_string(),
+                        Some(ADMIN_ID.to_string()),
+                        ADMIN_ID.to_string(),
+                        state
+                            .device_mgr
+                            .read()
+                            .unwrap()
+                            .admin_device()
+                            .name,
+                        "to_admin".to_string(),
+                    ))
+                } else if !is_valid_device_id(&tid) {
+                    Err((StatusCode::BAD_REQUEST, format!("Invalid target ID: {}", tid)))
+                } else if let Some(dev) = state.device_mgr.read().unwrap().get_device(&tid) {
+                    Ok((
+                        state.devices_dir.join(&tid).join("Received"),
+                        format!("Devices/{}/Received", tid),
+                        Some(tid.clone()),
+                        tid,
+                        dev.name,
+                        "peer_send".to_string(),
+                    ))
+                } else {
+                    Err((StatusCode::NOT_FOUND, format!("Target device {} not found", tid)))
+                }
+            } else if let Some(vault_raw) = t_lower.strip_prefix("vault:") {
+                let tid = vault_raw.trim().to_uppercase();
+                if tid == ADMIN_ID {
+                    Ok((
+                        state.shared_dir.clone(),
+                        "Shared".to_string(),
+                        None,
+                        "SHARED".to_string(),
+                        "Shared LAN".to_string(),
+                        "shared_lan".to_string(),
+                    ))
+                } else if !is_valid_device_id(&tid) {
+                    Err((StatusCode::BAD_REQUEST, format!("Invalid vault ID: {}", tid)))
+                } else if let Some(dev) = state.device_mgr.read().unwrap().get_device(&tid) {
+                    Ok((
+                        state.devices_dir.join(&tid).join("Shared"),
+                        format!("Devices/{}/Shared", tid),
+                        None,
+                        "VAULT".to_string(),
+                        format!("{} Vault", dev.name),
+                        "vault_upload".to_string(),
+                    ))
+                } else {
+                    Err((StatusCode::NOT_FOUND, format!("Target vault {} not found", tid)))
+                }
+            } else {
+                Err((StatusCode::BAD_REQUEST, format!("Invalid share target: {}", t)))
+            };
+
+        let (sec_root, sec_prefix, peer_target_id, to_id, to_name, direction) = match dest_info {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                errors.push((code, msg.clone()));
+                results.push(json!({ "target": t, "ok": false, "error": msg }));
+                continue;
+            }
+        };
+
+        if let Err(resp) = enforce_device_path_permission(
+            &state,
+            &caller.id,
+            caller.is_local,
+            caller.has_all_storage,
+            &caller.unlocked_vaults,
+            &sec_prefix,
+            PathOp::Write,
+        ) {
+            let status = resp.status();
+            let err_bytes = axum::body::to_bytes(resp.into_body(), 16384)
+                .await
+                .unwrap_or_default();
+            let err_msg = serde_json::from_slice::<Value>(&err_bytes)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "Permission denied".to_string());
+            errors.push((status, err_msg.clone()));
+            results.push(json!({ "target": t, "ok": false, "error": err_msg }));
+            continue;
+        }
+
+        let (owner_id, section_name) = parse_owner_and_section(&sec_prefix);
+        if owner_id != ADMIN_ID {
+            ensure_device_dirs(&state.devices_dir, &owner_id);
+        }
+
+        for (src_abs, fname, fsize) in &sources {
+            if !caller.is_local {
+                if let Err(resp) = check_host_disk_reserve(&sec_root, *fsize) {
+                    let status = resp.status();
+                    let err_msg = "Insufficient free disk space on host laptop".to_string();
+                    errors.push((status, err_msg.clone()));
+                    results.push(json!({ "target": t, "file": fname, "ok": false, "error": err_msg }));
+                    continue;
+                }
+            }
+            let cat_folder = category_to_folder(get_category(fname));
+            let dst_dir = sec_root.join(cat_folder);
+            if fs::create_dir_all(&dst_dir).await.is_err() {
+                errors.push((StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare destination".to_string()));
+                continue;
+            }
+            let final_path = get_unique_path_sync(&dst_dir.join(fname));
+            if let Err(e) = fs::copy(src_abs, &final_path).await {
+                let msg = format!("Copy failed: {}", e);
+                errors.push((StatusCode::INTERNAL_SERVER_ERROR, msg.clone()));
+                results.push(json!({ "target": t, "file": fname, "ok": false, "error": msg }));
+                continue;
+            }
+            let final_name = final_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(fname)
+                .to_string();
+            let rel_inside = final_path
+                .strip_prefix(&sec_root)
+                .unwrap_or(&final_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel_out = format!("{}/{}", sec_prefix, rel_inside);
+
+            if let Ok(ex_log) = state.exchange.write().unwrap().record_upload(
+                &rel_out,
+                &final_name,
+                *fsize,
+                cat_folder,
+                &direction,
+                &caller.id,
+                &caller.name,
+                &to_id,
+                &to_name,
+                &owner_id,
+            ) {
+                broadcast(&state, "exchange", serde_json::to_value(&ex_log).unwrap_or_default());
+            }
+
+            if let Some(ref pid) = peer_target_id {
+                broadcast(
+                    &state,
+                    "peer_file",
+                    json!({
+                        "fromId": caller.id,
+                        "fromName": caller.name,
+                        "targetId": pid,
+                        "name": final_name,
+                        "size": fsize,
+                        "path": rel_out,
+                    }),
+                );
+            }
+            broadcast(
+                &state,
+                "files",
+                json!({
+                    "action": "upload",
+                    "section": section_name.to_lowercase(),
+                    "name": final_name,
+                    "size": fsize,
+                    "fromId": caller.id,
+                    "fromName": caller.name,
+                    "toId": to_id,
+                    "ownerId": owner_id,
+                    "path": rel_out,
+                }),
+            );
+
+            shared_count += 1;
+            results.push(json!({
+                "target": t,
+                "file": final_name,
+                "path": rel_out,
+                "ok": true,
+            }));
+        }
+    }
+
+    if shared_count == 0 {
+        let (code, msg) = errors
+            .into_iter()
+            .next()
+            .unwrap_or((StatusCode::BAD_REQUEST, "Could not share files".to_string()));
+        return (
+            code,
+            Json(json!({ "ok": false, "error": msg, "results": results })),
+        )
+            .into_response();
+    }
+
+    invalidate_stats(&state);
+    state.security.write().unwrap().log(
+        "info",
+        &caller.ip,
+        "share_files",
+        &format!("{} shared {} file transfer(s)", caller.id, shared_count),
+    );
+    broadcast(&state, "security", json!({ "audit": true }));
+
+    Json(json!({
+        "ok": true,
+        "sharedCount": shared_count,
+        "results": results,
+    }))
+    .into_response()
 }
 
 // ---------- Shared Clipboard / Notes ----------

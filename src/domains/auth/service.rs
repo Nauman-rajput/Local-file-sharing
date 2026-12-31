@@ -19,6 +19,12 @@ pub(crate) async fn verify_login_async(
         return Err(LoginErr::Invalid);
     }
 
+    let _permit = state
+        .argon2_semaphore
+        .acquire()
+        .await
+        .map_err(|_| LoginErr::Invalid)?;
+
     let pw_check = password.clone();
     let matches = tokio::task::spawn_blocking(move || {
         let mut found = Vec::new();

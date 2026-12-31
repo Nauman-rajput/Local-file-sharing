@@ -125,6 +125,7 @@ pub async fn run() {
         upload_tracker: Arc::new(RwLock::new(ActiveUploadTracker::default())),
         metrics: Arc::new(Metrics::default()),
         stats_cache: Arc::new(RwLock::new(None)),
+        argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
     };
 
     // Supervised background janitor for abandoned chunked uploads

@@ -32,7 +32,10 @@ export const state = {
   category: 'all',     // 'all' | 'Images' | 'Videos' | 'Audio' | 'Documents' | 'Archives' | 'Apps' | 'Code' | 'Others'
   currentDir: '',      // '' or scoped subfolder
   categoryCounts: {},
-  uploadTarget: 'auto',
+  uploadTarget: 'personal',
+  pendingShareBatch: [],
+  shareModalPaths: [],
+  shareModalFileNames: [],
   items: [],
   notes: [],
   search: '',

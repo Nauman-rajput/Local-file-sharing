@@ -5,9 +5,13 @@ use crate::app::state::AppState;
 use crate::domains::auth::service::verify_login_async;
 use crate::domains::devices::api::get_device_stats;
 use crate::domains::devices::models::{SettingsPatch, ADMIN_ID};
-use crate::domains::devices::repository::hash_password_argon2;
+use crate::domains::devices::repository::{
+    hash_password_argon2, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
+};
 use crate::infrastructure::realtime::sse::broadcast;
-use crate::infrastructure::security::manager::MAX_FAILED_ATTEMPTS;
+use crate::infrastructure::security::manager::{
+    progressive_delay_ms, AttemptReservation, MAX_FAILED_ATTEMPTS,
+};
 use crate::infrastructure::security::middleware::enforce_access;
 use crate::shared::errors::json_err;
 use axum::{
@@ -82,6 +86,7 @@ async fn api_profile_get(
     };
     Json(json!({
         "id": dev.id,
+        "username": dev.username,
         "name": dev.name,
         "role": dev.role,
         "bio": dev.bio,
@@ -98,14 +103,15 @@ async fn api_profile_get(
 }
 
 #[derive(Deserialize)]
-struct ProfileUpdateReq {
-    name: Option<String>,
-    bio: Option<String>,
+pub(crate) struct ProfileUpdateReq {
+    pub(crate) name: Option<String>,
+    pub(crate) username: Option<String>,
+    pub(crate) bio: Option<String>,
     #[serde(rename = "deviceModel")]
-    device_model: Option<String>,
+    pub(crate) device_model: Option<String>,
 }
 
-async fn api_profile_update(
+pub(crate) async fn api_profile_update(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -116,14 +122,22 @@ async fn api_profile_update(
         Err(resp) => return resp,
     };
 
-    let dev = match state.device_mgr.write().unwrap().update_profile(
+    let dev = match state.device_mgr.write().unwrap().update_profile_with_username(
         &caller.id,
         body.name.as_deref(),
         body.bio.as_deref(),
         body.device_model.as_deref(),
+        body.username.as_deref(),
     ) {
         Ok(d) => d,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+        Err(e) => {
+            let status = if e.contains("already taken") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return json_err(status, &e);
+        }
     };
 
     // Keep online device list display names in sync when a user renames their profile.
@@ -155,6 +169,7 @@ async fn api_profile_update(
     Json(json!({
         "ok": true,
         "id": dev.id,
+        "username": dev.username,
         "name": dev.name,
         "bio": dev.bio,
         "deviceModel": dev.device_model,
@@ -163,14 +178,14 @@ async fn api_profile_update(
 }
 
 #[derive(Deserialize)]
-struct PasswordChangeReq {
+pub(crate) struct PasswordChangeReq {
     #[serde(rename = "currentPassword")]
-    current_password: Option<String>,
+    pub(crate) current_password: Option<String>,
     #[serde(rename = "newPassword")]
-    new_password: Option<String>,
+    pub(crate) new_password: Option<String>,
 }
 
-async fn api_profile_password(
+pub(crate) async fn api_profile_password(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -184,20 +199,24 @@ async fn api_profile_password(
         return json_err(StatusCode::BAD_REQUEST, "New password is required");
     };
 
-    // Remote callers must prove the current password (with the shared lockout);
+    // Remote callers must prove the current password (with atomic pre-verify lockout);
     // the host laptop is trusted by admin token + loopback identity.
+    let acct_key = format!("pw:{}", caller.id);
     if !caller.is_local {
         {
             let mut sec = state.security.write().unwrap();
-            if let Some(secs) = sec.lockout_remaining_secs(&caller.ip) {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({
-                        "error": format!("Too many failed attempts. Try again in {} seconds.", secs),
-                        "lockoutSeconds": secs
-                    })),
-                )
-                    .into_response();
+            match sec.check_and_reserve_attempt_for(&caller.ip, &acct_key) {
+                AttemptReservation::Locked { lockout_secs } => {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": format!("Too many failed attempts. Try again in {} seconds.", lockout_secs),
+                            "lockoutSeconds": lockout_secs
+                        })),
+                    )
+                        .into_response();
+                }
+                AttemptReservation::Allowed { .. } => {}
             }
         }
         let current = body.current_password.as_deref().unwrap_or("").to_string();
@@ -207,7 +226,11 @@ async fn api_profile_password(
                 .security
                 .write()
                 .unwrap()
-                .record_failed_attempt(&caller.ip);
+                .finalize_failed_attempt_for(&caller.ip, &acct_key);
+            let delay_ms = progressive_delay_ms(attempts);
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
             broadcast(&state, "security", json!({ "audit": true }));
             if let Some(secs) = locked_secs {
                 return (
@@ -229,50 +252,69 @@ async fn api_profile_password(
             )
                 .into_response();
         }
+        state
+            .security
+            .write()
+            .unwrap()
+            .refund_reserved_attempt_for(&caller.ip, &acct_key);
     }
 
     let next_len = next.chars().count();
-    if !(4..=64).contains(&next_len) {
+    if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&next_len) {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "Password must be 4 to 64 characters",
+            &format!(
+                "Password must be {} to {} characters",
+                MIN_PASSWORD_LEN, MAX_PASSWORD_LEN
+            ),
         );
     }
+    let _permit = match state.argon2_semaphore.acquire().await {
+        Ok(p) => p,
+        Err(_) => return json_err(StatusCode::SERVICE_UNAVAILABLE, "Server busy"),
+    };
     let next_pw = next.to_string();
     let hash_res = tokio::task::spawn_blocking(move || hash_password_argon2(&next_pw)).await;
+    drop(_permit);
     let new_hash = match hash_res {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    if let Err(e) = state
-        .device_mgr
-        .write()
-        .unwrap()
-        .apply_password_hash(&caller.id, new_hash)
-    {
-        return json_err(StatusCode::BAD_REQUEST, &e);
-    }
-
-    let revoked = state
-        .device_mgr
-        .write()
-        .unwrap()
-        .revoke_other_sessions(&caller.id, caller.token.as_deref().unwrap_or(""));
+    let (revoked, revoked_vaults, revoked_peers) = {
+        let mut dev_mgr = state.device_mgr.write().unwrap();
+        if let Err(e) = dev_mgr.apply_password_hash(&caller.id, new_hash) {
+            return json_err(StatusCode::BAD_REQUEST, &e);
+        }
+        let revoked = dev_mgr.revoke_other_sessions(&caller.id, caller.token.as_deref().unwrap_or(""));
+        let (rv, rp) = dev_mgr.revoke_vault_and_peer_access(&caller.id);
+        (revoked, rv, rp)
+    };
 
     state.security.write().unwrap().log(
         "info",
         &caller.ip,
         "password_change",
         &format!(
-            "{} changed their password ({} other session(s) revoked)",
-            caller.id, revoked
+            "{} changed their password ({} other session(s), {} vault unlock(s), {} peer grant(s) revoked)",
+            caller.id, revoked, revoked_vaults, revoked_peers
         ),
+    );
+    broadcast(
+        &state,
+        "peer",
+        json!({ "action": "revoked", "fromId": caller.id }),
     );
     broadcast(&state, "security", json!({ "audit": true }));
 
-    Json(json!({ "ok": true, "revokedSessions": revoked })).into_response()
+    Json(json!({
+        "ok": true,
+        "revokedSessions": revoked,
+        "revokedVaultUnlocks": revoked_vaults,
+        "revokedPeerGrants": revoked_peers,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -462,15 +504,24 @@ async fn api_profile_public(
             .unwrap()
             .values()
             .any(|d| d.id == target);
-    let (name, role, bio, device_model, has_avatar, created_at) = match dev {
+    let (username, name, role, bio, device_model, has_avatar, created_at) = match dev {
         Some(d) => {
             let has_av = d.has_avatar();
-            (d.name, d.role, d.bio, d.device_model, has_av, d.created_at)
+            (
+                d.username,
+                d.name,
+                d.role,
+                d.bio,
+                d.device_model,
+                has_av,
+                d.created_at,
+            )
         }
         None if target == ADMIN_ID => {
             let admin = state.device_mgr.read().unwrap().admin_device();
             let has_av = admin.has_avatar();
             (
+                admin.username,
                 admin.name,
                 admin.role,
                 admin.bio,
@@ -484,6 +535,7 @@ async fn api_profile_public(
 
     Json(json!({
         "id": target,
+        "username": username,
         "name": name,
         "role": role,
         "bio": bio,

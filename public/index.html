@@ -94,9 +94,13 @@
           <input id="regDeviceName" type="text" maxlength="40" placeholder="e.g. Android Phone, iPhone, Laptop" autocomplete="off" required />
         </div>
         <div class="field-group">
+          <label for="regUsername">Username <span class="muted">(optional)</span></label>
+          <input id="regUsername" type="text" maxlength="24" placeholder="e.g. nauman — login with username instead of ID" autocomplete="username" />
+        </div>
+        <div class="field-group">
           <label for="regPassword">Set Your Password</label>
           <div class="pw-field-wrap">
-            <input id="regPassword" type="password" minlength="4" maxlength="64" placeholder="Min 4 characters" autocomplete="new-password" required />
+            <input id="regPassword" type="password" minlength="8" maxlength="64" placeholder="Min 8 characters" autocomplete="new-password" required />
             <button type="button" class="pw-toggle-btn" data-toggle-pw="regPassword" aria-label="Show password" title="Show/hide password">👁</button>
           </div>
         </div>
@@ -110,8 +114,8 @@
       <!-- Tab 2: Unlock Existing ID -->
       <form id="loginForm" class="auth-form hidden">
         <div class="field-group">
-          <label for="loginDeviceId">Device ID <span class="muted">(optional)</span></label>
-          <input id="loginDeviceId" type="text" maxlength="20" placeholder="Device ID (optional, e.g. LD-4829)" autocomplete="off" />
+          <label for="loginDeviceId">Username or Device ID</label>
+          <input id="loginDeviceId" type="text" maxlength="24" placeholder="e.g. nauman or LD-4829" autocomplete="username" required />
         </div>
         <div class="field-group">
           <label for="loginPassword">Password</label>
@@ -120,7 +124,10 @@
             <button type="button" class="pw-toggle-btn" data-toggle-pw="loginPassword" aria-label="Show password" title="Show/hide password">👁</button>
           </div>
         </div>
-        <p class="muted small-text auth-hint">Tip: Leave Device ID blank to unlock automatically using your password alone.</p>
+        <div id="loginJoinPinGroup" class="field-group hidden">
+          <label for="loginJoinPin">LAN Join PIN (shown on laptop)</label>
+          <input id="loginJoinPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="6-Digit PIN" autocomplete="off" />
+        </div>
         <button id="btnLoginSubmit" type="submit" class="btn btn-primary btn-block">Unlock ID</button>
       </form>
 
@@ -302,7 +309,7 @@
               <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
               <path d="M7 11V7a5 5 0 0 1 9.9-1"/>
             </svg>
-            <span class="side-nav-text">Vaults</span>
+            <span class="side-nav-text">Other Vaults</span>
             <span id="vaultsCountBadge" class="tab-badge side-badge">0</span>
           </button>
           <button id="tabBtnPersonal" type="button" class="side-nav-item" data-tab="personal" aria-selected="false">
@@ -479,6 +486,35 @@
             <p class="storage-gate-wait-text">⏳ Waiting for Admin approval on laptop...</p>
             <button id="btnCheckAllStorageStatus" class="btn btn-xs btn-secondary" type="button">Check Status</button>
           </div>
+        </div>
+
+        <!-- Password Gate for Own Vault (uses same password as account) -->
+        <div id="myVaultLockGate" class="storage-gate-card hidden">
+          <div class="storage-gate-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+              <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+            </svg>
+          </div>
+          <h3>My Vault is Password-Protected</h3>
+          <p class="muted">Enter your account password to unlock and manage your Vault.</p>
+          <form id="myVaultUnlockForm" class="auth-form" style="max-width:320px;margin:14px auto 0;text-align:left;">
+            <div class="field-group">
+              <label for="myVaultPasswordInput">Account Password</label>
+              <div class="pw-field-wrap">
+                <input id="myVaultPasswordInput" type="password" maxlength="64" placeholder="Enter your account password" autocomplete="current-password" required />
+                <button type="button" class="pw-toggle-btn" data-toggle-pw="myVaultPasswordInput" aria-label="Show password" title="Show/hide password">👁</button>
+              </div>
+            </div>
+            <p id="myVaultUnlockError" class="error-text hidden" style="margin:0;"></p>
+            <button id="btnMyVaultUnlockSubmit" type="submit" class="btn btn-primary btn-block">🔓 Unlock My Vault</button>
+          </form>
+        </div>
+
+        <!-- Unlocked Bar for Own Vault -->
+        <div id="myVaultUnlockedBar" class="unlocked-vaults-bar hidden">
+          <span class="muted small-text" style="font-weight:700;">🔓 My Vault Unlocked</span>
+          <button id="btnLockMyVault" type="button" class="btn btn-xs btn-secondary">🔒 Lock Vault</button>
         </div>
 
         <!-- Upload Dropzone -->
@@ -839,6 +875,7 @@
               <div class="profile-header-meta">
                 <div class="profile-id-line">
                   <span id="profDeviceId" class="peer-id-code">—</span>
+                  <span id="profUsernamePill" class="pill-badge hidden">@—</span>
                   <button type="button" id="btnProfCopyId" class="btn btn-xs btn-secondary">Copy ID</button>
                 </div>
                 <div class="profile-avatar-actions">
@@ -852,6 +889,10 @@
               <div class="field-group">
                 <label for="profName">Display Name</label>
                 <input id="profName" type="text" maxlength="40" placeholder="Your device name" required />
+              </div>
+              <div id="profUsernameGroup" class="field-group">
+                <label for="profUsername">Username <span class="muted">(optional — used for login instead of Device ID)</span></label>
+                <input id="profUsername" type="text" maxlength="24" placeholder="e.g. nauman (leave blank to login with ID)" autocomplete="username" />
               </div>
               <div class="field-group">
                 <label for="profDeviceModel">Device Model <span class="muted">(optional)</span></label>
@@ -874,11 +915,11 @@
               </div>
               <div class="field-group">
                 <label for="profNewPw">New Password</label>
-                <input id="profNewPw" type="password" minlength="4" maxlength="64" placeholder="Min 4 characters" autocomplete="new-password" required />
+                <input id="profNewPw" type="password" minlength="8" maxlength="64" placeholder="Min 8 characters" autocomplete="new-password" required />
               </div>
               <div class="field-group">
                 <label for="profConfirmPw">Confirm New Password</label>
-                <input id="profConfirmPw" type="password" minlength="4" maxlength="64" placeholder="Re-enter new password" autocomplete="new-password" required />
+                <input id="profConfirmPw" type="password" minlength="8" maxlength="64" placeholder="Re-enter new password" autocomplete="new-password" required />
               </div>
               <p id="profPwError" class="error-text hidden" style="margin:0;"></p>
               <button id="btnProfUpdatePw" type="submit" class="btn btn-secondary btn-sm">Update Password</button>
@@ -1039,6 +1080,7 @@
       <div class="modal-body center-text">
         <div id="pubProfAvatar" class="avatar-circle avatar-lg" style="margin:0 auto 12px;">?</div>
         <h3 id="pubProfName" style="margin:0 0 4px;">—</h3>
+        <div id="pubProfUsername" class="muted small-text hidden" style="margin-bottom:4px;">@—</div>
         <div class="pub-prof-id-row">
           <span id="pubProfId" class="peer-id-code">—</span>
           <span id="pubProfOnline" class="peer-status-badge">—</span>
@@ -1082,12 +1124,12 @@
       </div>
       <div class="modal-body">
         <p class="muted small-text" style="margin-top:0;">
-          Enter another device's password (Device ID is optional) to browse &amp; send files to its Shared Vault while staying signed in as your own ID.
+          Enter another device's ID and password to browse &amp; send files to its Shared Vault while staying signed in as your own ID.
         </p>
         <form id="unlockVaultForm" class="auth-form">
           <div class="field-group">
-            <label for="vaultUnlockId">Device ID <span class="muted">(optional)</span></label>
-            <input id="vaultUnlockId" type="text" maxlength="20" placeholder="e.g. LD-4829 (leave blank for password-only)" autocomplete="off" />
+            <label for="vaultUnlockId">Username or Device ID</label>
+            <input id="vaultUnlockId" type="text" maxlength="24" placeholder="e.g. nauman or LD-4829" autocomplete="off" required />
           </div>
           <div class="field-group">
             <label for="vaultUnlockPassword">Vault Password</label>
@@ -1099,6 +1141,30 @@
           <p id="vaultUnlockError" class="error-text hidden" style="margin:0;"></p>
           <button id="btnUnlockVaultSubmit" type="submit" class="btn btn-primary btn-block">Unlock Shared Vault</button>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Share Uploaded Files Modal (Shown automatically after uploading to Personal) -->
+  <div id="shareUploadedModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
+    <div class="modal-backdrop" data-close="shareUploadedModal"></div>
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="shareModalTitle">📤 Share Uploaded File(s)</h3>
+        <button class="icon-btn" data-close="shareUploadedModal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="shareModalSummary" class="small-text" style="margin-top:0; line-height:1.5;">
+          Saved in your Personal folder — choose who you want to share with:
+        </p>
+        <div id="shareModalFilesList" class="sec-list" style="margin-bottom:12px;"></div>
+        <div class="sec-section-title" style="margin-bottom:8px;">Select Recipients / Destinations</div>
+        <div id="shareModalTargetsList" class="sec-list" style="max-height:240px; overflow-y:auto;"></div>
+        <p id="shareModalError" class="error-text hidden" style="margin:8px 0 0;"></p>
+        <div style="display:flex; gap:10px; margin-top:16px; flex-wrap:wrap;">
+          <button id="btnShareSkip" type="button" class="btn btn-secondary" style="flex:1; min-width:130px;">Keep in Personal Only</button>
+          <button id="btnShareConfirm" type="button" class="btn btn-primary" style="flex:1; min-width:130px;">Share Selected</button>
+        </div>
       </div>
     </div>
   </div>

@@ -42,12 +42,16 @@ export async function loadInfo() {
 
   if (info.policy) state.policy = info.policy;
 
-  // Host-only controls (Open Folder + Security Center + PIN chip + Server Monitor tab)
+  // Host-only controls (Open Folder + Security Center + PIN chip + Server Monitor + Connected Devices Mesh)
   const pinChip = $('statPinChip');
+  const peerPanel = $('peerDevicesPanel');
+  const connListBox = $('connectedDevicesList');
   if (info.isLocal) {
     $('btnOpenFolder').classList.remove('hidden');
     $('btnPinSettings').classList.remove('hidden');
     $('tabBtnAdminMonitor').classList.remove('hidden');
+    if (peerPanel) peerPanel.classList.remove('hidden');
+    if (connListBox) connListBox.classList.remove('hidden');
     $('pinBtnLabel').textContent = info.pinEnabled ? `Security · PIN ${info.pin}` : 'Security';
     if (info.pinEnabled && info.pin) {
       pinChip.textContent = `PIN: ${info.pin}`;
@@ -69,6 +73,11 @@ export async function loadInfo() {
     $('btnPinSettings').classList.add('hidden');
     $('tabBtnAdminMonitor').classList.add('hidden');
     $('allStorageAlertBar').classList.add('hidden');
+    if (peerPanel) peerPanel.classList.add('hidden');
+    if (connListBox) {
+      connListBox.innerHTML = '';
+      connListBox.classList.add('hidden');
+    }
     pinChip.classList.add('hidden');
   }
 
@@ -745,16 +754,17 @@ export function renderHomeQuickCards() {
   const shrCnt = ($('sharedCountBadge') && $('sharedCountBadge').textContent) || '0';
   const perCnt = ($('personalCountBadge') && $('personalCountBadge').textContent) || '0';
   const libCnt = ($('allStorageCountBadge') && $('allStorageCountBadge').textContent) || '0';
-  const vaultCnt = String((state.unlockedVaults || []).length);
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const vaultCnt = String((state.unlockedVaults || []).filter((id) => id !== myId).length);
   const msgCnt = state.messages.totalUnread || 0;
   const isAdmin = Boolean(state.info && state.info.isLocal);
   const notesCnt = state.notes.length || 0;
 
   const cards = [
-    { tab: 'received', icon: '📥', title: 'Received', sub: 'Incoming files', count: recCnt },
+    { tab: 'received', icon: '📥', title: 'Received', sub: 'Incoming files only', count: recCnt },
     { tab: 'shared', icon: '📤', title: 'Shared', sub: 'Shared on LAN', count: shrCnt },
-    { tab: 'vault', icon: '🔓', title: 'Vaults', sub: 'Unlocked IDs', count: vaultCnt },
-    { tab: 'personal', icon: '🔒', title: 'Personal', sub: 'Private folder', count: perCnt },
+    { tab: 'vault', icon: '🔓', title: 'Other Vaults', sub: 'Other unlocked IDs', count: vaultCnt },
+    { tab: 'personal', icon: '🔒', title: 'Personal', sub: 'Upload & private files', count: perCnt },
     { tab: 'all_storage', icon: '📚', title: 'Library', sub: canAccessAllStorage() ? 'All server files' : 'Needs Admin approval', count: canAccessAllStorage() ? libCnt : '🔒' },
     { tab: 'messages', icon: '💬', title: 'Messages', sub: 'Private 1-to-1 chat', count: msgCnt > 0 ? String(msgCnt) : '' },
     isAdmin

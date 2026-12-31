@@ -20,10 +20,14 @@ All notable changes to **LocalDrop Rust** are documented in this file.
 - **Embedded Windows `.exe` Icon & Version Metadata:** Added `build.rs` and `resources.rc` to embed multi-size `public/logo.ico` (`256/64/32`) and PE `VERSIONINFO` (`1.1.0.0`, `LocalDrop Rust`) directly into `localdrop.exe`.
 - **Admin Default Profile & UI Polish:** Set clean fresh default display name `"Admin"` with hostname in `device_model`, built-in embedded `logo.png` avatar fallback (`Remove` stores `"none"`), alphanumeric `getInitials()`, and Profile modal scroll reset on tab switch.
 - **Messages / Private Chat UI Fix:** Moved `white-space: pre-wrap` from `.chat-bubble` to `.chat-bubble-text` and removed indented template newlines inside bubbles to eliminate stretched vertical spacing, added `flex-shrink: 0` and clean timestamp styling, consolidated duplicate `.chat-composer textarea` rules, and aligned the Send button to `40px` height.
+- **Parallel Lockout, Argon2 Semaphore & Auth Hardening:** Added atomic pre-verify attempt reservation (`check_and_reserve_attempt_for`), Argon2 concurrency semaphore (`4`), required identifier (`username` / `deviceId`) on login & vault unlock, Join PIN enforcement on login, and minimum `8`-character password policy (`8–64`).
+- **Vault & Peer Revocation on Password Change:** Changing a password removes that device from every session's `unlocked_vaults`, `admin_unlocked_vaults`, and all `peer_grants` / `peer_requests`.
+- **Viewer-Scoped IP & Connected-Devices Privacy:** `get_device_stats_for_viewer`, `/api/info`, `/api/peers`, SSE `devices`, and UI hide connected devices and other users' IPs from non-Admin clients (even with All-Storage grant).
+- **Personal-First Upload & Auto-Share, Password-Protected Own Vault, Upload-Free Received Tab & Username Login:** Default uploads land in `Personal` and auto-open `#shareUploadedModal` (`POST /api/files/share`); `My Vault` requires unlocking with the account password (`POST /api/auth/lock-vault`, `#myVaultLockGate`); sidebar clarifies `Other Vaults`; `Received`/`My Inbox` hides the upload dropzone and blocks drops; optional unique `username` (`3–24` chars) enforces username login when set or Device ID login when unset.
 
 ### Documentation & Verification
 - Added `docs/ARCHITECTURE.md` (layer map, ES module contract, operational limits, and non-destructive future SQLite migration & rollback guide) and updated `SECURITY.md` with the explicit plain-HTTP/LAN threat model and `LOCALDROP_ADMIN_TOKEN` guidance.
-- Expanded automated suite to **30/30 passing tests**, **0 clippy warnings**, and verified **38/38 live E2E checks** against the standalone release binary.
+- Expanded automated suite to **35/35 passing tests**, and verified **38/38 live E2E checks** against the standalone release binary.
 
 ## [1.0.2] - 2026-12-28
 

@@ -4,17 +4,17 @@ import { app } from '../../core/registry.js';
 export function renderUploadTargetOptions() {
   const sel = $('uploadTargetSelect');
   if (!sel) return;
-  const prev = state.uploadTarget || 'auto';
-  const isDeviceUser = Boolean(state.me && state.me.id && state.me.id !== 'ADMIN' && state.me.role !== 'admin');
+  const prev = state.uploadTarget || 'personal';
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const isDeviceUser = Boolean(myId && myId !== 'ADMIN' && state.me.role !== 'admin');
+  const myVaultUnlocked = isDeviceUser && (state.unlockedVaults || []).includes(myId);
 
   const opts = [
-    { value: 'auto', label: 'Auto (Smart Folder)' },
-    { value: 'personal', label: '🔒 My Personal Directory' },
-    { value: 'received', label: 'Laptop: Received' },
+    { value: 'personal', label: '🔒 My Personal Directory (Default)' },
     { value: 'shared', label: 'Laptop: Shared' },
   ];
-  if (isDeviceUser) {
-    opts.push({ value: 'my_shared', label: `My Vault (${state.me.id})` });
+  if (myVaultUnlocked) {
+    opts.push({ value: 'my_shared', label: `My Vault (${myId}) 🔓` });
   }
   for (const peerId of (state.peers.activePeers || [])) {
     const name = app.getDeviceNameById(peerId);
@@ -22,6 +22,7 @@ export function renderUploadTargetOptions() {
     opts.push({ value: `peer:${peerId}`, label });
   }
   for (const vaultId of (state.unlockedVaults || [])) {
+    if (vaultId === myId) continue;
     const name = app.getDeviceNameById(vaultId);
     const label = name && name !== vaultId ? `Send to ${vaultId} (${name}) Vault 🔑` : `Send to ${vaultId} Vault 🔑`;
     opts.push({ value: `vault:${vaultId}`, label });
@@ -32,7 +33,7 @@ export function renderUploadTargetOptions() {
     .join('');
 
   const stillValid = opts.some((o) => o.value === prev);
-  state.uploadTarget = stillValid ? prev : 'auto';
+  state.uploadTarget = stillValid ? prev : 'personal';
   sel.value = state.uploadTarget;
 }
 
@@ -64,7 +65,12 @@ export function applyLanSafetyUI() {
 }
 
 export function syncFilePanelVisibility() {
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const isDeviceUser = Boolean(myId && myId !== 'ADMIN' && state.me.role !== 'admin');
   const isGateActive = state.scope === 'all_storage' && !canAccessAllStorage();
+  const isMyVaultLocked = state.scope === 'my_shared' && isDeviceUser && !(state.unlockedVaults || []).includes(myId);
+  const isMyVaultUnlockedView = state.scope === 'my_shared' && isDeviceUser && !isMyVaultLocked;
+  const isReceivedScope = state.scope === 'received' || state.scope === 'my_received';
   const isReadOnlyRemote = Boolean(state.info && !state.info.isLocal && state.policy.readOnlyLan);
   const isInspector = state.scope === 'user_files';
 
@@ -74,16 +80,35 @@ export function syncFilePanelVisibility() {
     $('allStorageGatePendingBox').classList.toggle('hidden', !state.allStoragePending);
   }
 
+  const vaultLockGate = $('myVaultLockGate');
+  if (vaultLockGate) vaultLockGate.classList.toggle('hidden', !isMyVaultLocked);
+  const vaultUnlockedBar = $('myVaultUnlockedBar');
+  if (vaultUnlockedBar) vaultUnlockedBar.classList.toggle('hidden', !isMyVaultUnlockedView);
+
   $('allStorageFiltersBar').classList.toggle('hidden', state.scope !== 'all_storage' || isGateActive);
   $('userFilesInspectorBar').classList.toggle('hidden', !isInspector);
-  $('dropzone').classList.toggle('hidden', isGateActive || isReadOnlyRemote || isInspector);
-  $('btnNewFolder').classList.toggle('hidden', state.scope === 'all_storage' || isInspector);
-  $('explorerToolbar').classList.toggle('hidden', isGateActive);
-  $('categoryChips').classList.toggle('hidden', isGateActive);
-  $('fileContainer').classList.toggle('hidden', isGateActive);
-  if (isGateActive) {
+  $('dropzone').classList.toggle('hidden', isGateActive || isMyVaultLocked || isReadOnlyRemote || isInspector || isReceivedScope);
+  $('btnNewFolder').classList.toggle('hidden', state.scope === 'all_storage' || isInspector || isReceivedScope || isMyVaultLocked);
+  $('explorerToolbar').classList.toggle('hidden', isGateActive || isMyVaultLocked);
+  $('categoryChips').classList.toggle('hidden', isGateActive || isMyVaultLocked);
+  $('fileContainer').classList.toggle('hidden', isGateActive || isMyVaultLocked);
+  if (isGateActive || isMyVaultLocked) {
     $('selectionBar').classList.add('hidden');
     $('emptyState').classList.add('hidden');
+  }
+  const emptyTitle = $('emptyState').querySelector('h3');
+  const emptyDesc = $('emptyState').querySelector('p');
+  if (emptyTitle && emptyDesc) {
+    if (isReceivedScope) {
+      emptyTitle.textContent = 'No received files yet';
+      emptyDesc.textContent = 'Files sent to you by other devices will appear here.';
+    } else if (state.scope === 'personal') {
+      emptyTitle.textContent = 'Your Personal folder is empty';
+      emptyDesc.textContent = 'Upload files here — you will be asked automatically who to share them with.';
+    } else {
+      emptyTitle.textContent = 'No files here yet';
+      emptyDesc.textContent = 'Upload from your phone or drag & drop files from your laptop — they appear here immediately.';
+    }
   }
   app.updateAllStorageBadge();
 }
@@ -91,7 +116,7 @@ export function syncFilePanelVisibility() {
 
 export function updateDropzoneDestinationLabel() {
   const isLocal = Boolean(state.info && state.info.isLocal);
-  const targetMode = state.uploadTarget || 'auto';
+  const targetMode = state.uploadTarget || 'personal';
 
   if (targetMode.startsWith('peer:')) {
     const peerId = targetMode.slice(5);
@@ -114,7 +139,7 @@ export function updateDropzoneDestinationLabel() {
   if (targetMode === 'personal' || (targetMode === 'auto' && state.scope === 'personal')) {
     const myId = state.me ? state.me.id : (isLocal ? 'ADMIN' : 'My Device');
     $('dropzoneTitle').textContent = `Upload to 🔒 My Personal Directory (${myId}) — Auto-Sorted`;
-    $('dropzoneSub').textContent = 'Files save directly into your private Personal/<Category>/ directory.';
+    $('dropzoneSub').textContent = 'Files save in your Personal folder first, then you choose who to share them with.';
     return;
   }
 
@@ -128,20 +153,16 @@ export function updateDropzoneDestinationLabel() {
   const resolvedSection = targetMode === 'auto'
     ? (state.scope === 'my_shared' ? `My Vault (${state.me ? state.me.id : 'Me'})`
       : state.scope === 'vault' && state.activeVaultId ? `${state.activeVaultId} Vault`
-      : isLocal ? 'Shared (Laptop)' : 'Received (Laptop)')
-    : (targetMode === 'shared' ? 'Shared (Laptop)' : 'Received (Laptop)');
+      : state.scope === 'shared' ? 'Shared (Laptop)'
+      : 'Personal')
+    : (targetMode === 'shared' ? 'Shared (Laptop)' : 'Personal');
 
   if (state.currentDir && state.currentDir !== 'Received' && state.currentDir !== 'Shared' && state.currentDir !== 'Personal' && targetMode === 'auto') {
     $('dropzoneTitle').textContent = `Upload into ${state.currentDir}`;
     $('dropzoneSub').textContent = 'Files will be saved directly inside this folder.';
   } else {
-    const hint = isLocal && targetMode === 'auto' && state.scope !== 'vault'
-      ? 'Laptop → Shared/<Category> (visible to Mobile)'
-      : !isLocal && targetMode === 'auto' && state.scope !== 'my_shared' && state.scope !== 'vault'
-        ? 'Mobile → Received/<Category> (saved on Laptop)'
-        : `Auto-sorted into ${resolvedSection} by category`;
     $('dropzoneTitle').textContent = `Upload to ${resolvedSection} — Auto-Sorted`;
-    $('dropzoneSub').textContent = hint;
+    $('dropzoneSub').textContent = `Auto-sorted into ${resolvedSection} by category`;
   }
 }
 
@@ -150,6 +171,13 @@ export async function loadFiles(dir = state.currentDir) {
   state.currentDir = dir;
 
   if (state.scope === 'all_storage' && !canAccessAllStorage()) {
+    syncFilePanelVisibility();
+    return;
+  }
+
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const isDeviceUser = Boolean(myId && myId !== 'ADMIN' && state.me.role !== 'admin');
+  if (state.scope === 'my_shared' && isDeviceUser && !(state.unlockedVaults || []).includes(myId)) {
     syncFilePanelVisibility();
     return;
   }
@@ -180,6 +208,13 @@ export async function loadFiles(dir = state.currentDir) {
       if (typeof err.data.allStoragePending === 'boolean') {
         state.allStoragePending = err.data.allStoragePending;
       }
+      syncFilePanelVisibility();
+      return;
+    }
+    if (err && err.status === 403 && err.data && err.data.vaultLocked) {
+      const lockedId = err.data.vaultId || myId;
+      state.unlockedVaults = (state.unlockedVaults || []).filter((id) => id !== lockedId);
+      app.renderUnlockedVaultTabs();
       syncFilePanelVisibility();
       return;
     }
@@ -448,6 +483,9 @@ export function renderFiles() {
     const downloadUrl = `/api/files/download?path=${encodedPath}`;
     const isOwnDeviceScope = state.scope === 'my_shared' || state.scope === 'my_received' || state.scope === 'personal';
     const canModify = (state.info && state.info.isLocal) || (isOwnDeviceScope && !state.policy.readOnlyLan) || (!state.policy.protectDelete && !state.policy.readOnlyLan);
+    const shareBtn = (!item.isDir && state.scope === 'personal')
+      ? `<button class="btn btn-secondary btn-icon-only" data-action="share" data-path="${app.escapeHtml(item.path)}" title="Share this file">↗</button>`
+      : '';
     const modifyBtns = canModify
       ? `<button class="btn btn-secondary btn-icon-only" data-action="rename" data-path="${app.escapeHtml(item.path)}" title="Rename">✎</button>
          <button class="btn btn-danger btn-icon-only" data-action="delete" data-path="${app.escapeHtml(item.path)}" title="Delete">✕</button>`
@@ -471,6 +509,7 @@ export function renderFiles() {
           </div>
           <div class="file-actions">
             <a class="btn btn-primary" href="${downloadUrl}" download>${item.isDir ? 'ZIP' : 'Download'}</a>
+            ${shareBtn}
             ${modifyBtns}
           </div>
         </div>
@@ -496,6 +535,9 @@ export function renderFiles() {
         } else {
           openPreview(item);
         }
+      } else if (action === 'share') {
+        e.stopPropagation();
+        openShareUploadedModal([{ path: item.path, name: item.name, size: item.size }]);
       } else if (action === 'rename') {
         e.stopPropagation();
         promptRename(item);
@@ -651,6 +693,146 @@ export async function downloadSelectedZip() {
 
 // Clipboard / Notes
 
+// Share Uploaded Files Modal
+export function openShareUploadedModal(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  state.shareModalPaths = items.map((x) => x.path).filter(Boolean);
+  state.shareModalFileNames = items.map((x) => x.name || x.path);
+  if (state.shareModalPaths.length === 0) return;
+
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const isLocal = Boolean(state.info && state.info.isLocal);
+  const isDeviceUser = Boolean(myId && myId !== 'ADMIN' && state.me.role !== 'admin');
+  const activePeers = new Set(state.peers.activePeers || []);
+  const outgoingPeers = new Set((state.peers.outgoingRequests || []).map((r) => (typeof r === 'string' ? r : r.targetId)));
+  const myVaultUnlocked = isDeviceUser && (state.unlockedVaults || []).includes(myId);
+
+  const summary = $('shareModalSummary');
+  if (summary) {
+    summary.textContent = items.length === 1
+      ? `"${items[0].name}" saved in Personal — choose who to share with:`
+      : `${items.length} files saved in Personal — choose who to share with:`;
+  }
+
+  const filesBox = $('shareModalFilesList');
+  if (filesBox) {
+    filesBox.innerHTML = items.map((f) => `
+      <div class="sec-dev-row" style="padding:6px 10px;">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${app.escapeHtml(f.name)}</span>
+        <span class="muted small-text">${app.escapeHtml(app.formatBytes(f.size || 0))}</span>
+      </div>
+    `).join('');
+  }
+
+  const targetRows = [];
+  targetRows.push(`
+    <label class="sec-dev-row" style="cursor:pointer;">
+      <div><strong>📢 Shared LAN</strong> <span class="muted small-text">Visible to all LAN users</span></div>
+      <input type="checkbox" class="share-target-chk" value="shared" />
+    </label>
+  `);
+  if (!isLocal) {
+    targetRows.push(`
+      <label class="sec-dev-row" style="cursor:pointer;">
+        <div><strong>💻 Laptop Admin (Received)</strong> <span class="muted small-text">Send straight to Laptop Inbox</span></div>
+        <input type="checkbox" class="share-target-chk" value="peer:ADMIN" />
+      </label>
+    `);
+  }
+  if (myVaultUnlocked) {
+    targetRows.push(`
+      <label class="sec-dev-row" style="cursor:pointer;">
+        <div><strong>🔓 My Vault (${app.escapeHtml(myId)})</strong> <span class="muted small-text">Copy to your password-protected Vault</span></div>
+        <input type="checkbox" class="share-target-chk" value="my_shared" />
+      </label>
+    `);
+  }
+
+  const otherUsers = (state.peers.registered || []).filter((u) => u && u.id && u.id !== myId && u.id !== 'ADMIN');
+  for (const u of otherUsers) {
+    const canSend = isLocal || activePeers.has(u.id) || (state.unlockedVaults || []).includes(u.id);
+    const isPending = outgoingPeers.has(u.id);
+    if (canSend) {
+      targetRows.push(`
+        <label class="sec-dev-row" style="cursor:pointer;">
+          <div><strong>${app.escapeHtml(u.name || u.id)}</strong> <span class="peer-id-code">${app.escapeHtml(u.id)}</span></div>
+          <input type="checkbox" class="share-target-chk" value="peer:${app.escapeHtml(u.id)}" />
+        </label>
+      `);
+    } else if (isPending) {
+      targetRows.push(`
+        <div class="sec-dev-row">
+          <div><strong>${app.escapeHtml(u.name || u.id)}</strong> <span class="peer-id-code">${app.escapeHtml(u.id)}</span></div>
+          <span class="peer-status-badge pending">⏳ Requested</span>
+        </div>
+      `);
+    } else {
+      targetRows.push(`
+        <div class="sec-dev-row">
+          <div><strong>${app.escapeHtml(u.name || u.id)}</strong> <span class="peer-id-code">${app.escapeHtml(u.id)}</span></div>
+          <button type="button" class="btn btn-xs btn-secondary" data-share-req-peer="${app.escapeHtml(u.id)}">Request Share</button>
+        </div>
+      `);
+    }
+  }
+
+  const targetsBox = $('shareModalTargetsList');
+  if (targetsBox) {
+    targetsBox.innerHTML = targetRows.join('');
+    targetsBox.querySelectorAll('[data-share-req-peer]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const pid = btn.dataset.shareReqPeer;
+        btn.disabled = true;
+        await app.sendPeerRequest(pid);
+        btn.textContent = 'Requested';
+      });
+    });
+  }
+
+  const errEl = $('shareModalError');
+  if (errEl) errEl.classList.add('hidden');
+  app.openModal('shareUploadedModal');
+}
+
+export async function submitShareUploadedModal() {
+  const errEl = $('shareModalError');
+  if (errEl) errEl.classList.add('hidden');
+  const checked = Array.from(document.querySelectorAll('#shareModalTargetsList .share-target-chk:checked'))
+    .map((el) => el.value)
+    .filter(Boolean);
+  if (checked.length === 0) {
+    if (errEl) {
+      errEl.textContent = 'Select at least one recipient or click "Keep in Personal Only".';
+      errEl.classList.remove('hidden');
+    }
+    return;
+  }
+  const btn = $('btnShareConfirm');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await app.apiFetch('/api/files/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        paths: state.shareModalPaths,
+        targets: checked,
+      }),
+    });
+    app.closeModal('shareUploadedModal');
+    app.toast(`Shared ${res.sharedCount || state.shareModalPaths.length} item(s) successfully`, 'success');
+    state.shareModalPaths = [];
+    state.shareModalFileNames = [];
+    app.scheduleFilesRefresh();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message || 'Could not share file(s)';
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 Object.assign(app, {
   renderUploadTargetOptions,
   applyLanSafetyUI,
@@ -671,4 +853,6 @@ Object.assign(app, {
   promptRename,
   confirmDelete,
   downloadSelectedZip,
+  openShareUploadedModal,
+  submitShareUploadedModal,
 });

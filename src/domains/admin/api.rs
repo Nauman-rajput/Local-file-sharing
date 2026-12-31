@@ -1,6 +1,7 @@
 use crate::app::state::AppState;
-use crate::domains::devices::api::get_device_stats;
+use crate::domains::devices::api::{get_device_stats, get_device_stats_for_viewer};
 use crate::domains::devices::models::{is_valid_device_id, ADMIN_ID};
+use crate::domains::devices::repository::{MAX_PASSWORD_LEN, MIN_PASSWORD_LEN};
 use crate::domains::file_transfer::api::{
     get_cached_stats, invalidate_stats, walk_section_stats_sync,
 };
@@ -426,31 +427,43 @@ pub(crate) async fn api_security_policy(
         let pw_len = ap.chars().count();
         let new_hash = if pw_len == 0 {
             None
-        } else if !(4..=64).contains(&pw_len) {
+        } else if !(MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&pw_len) {
             return json_err(
                 StatusCode::BAD_REQUEST,
-                "Admin password must be 4 to 64 characters",
+                &format!(
+                    "Admin password must be {} to {} characters",
+                    MIN_PASSWORD_LEN, MAX_PASSWORD_LEN
+                ),
             );
         } else {
+            let _permit = match state.argon2_semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return json_err(StatusCode::SERVICE_UNAVAILABLE, "Server busy"),
+            };
             let pw_clone = ap.clone();
-            match tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 crate::domains::devices::repository::hash_password_argon2(&pw_clone)
             })
-            .await
-            {
+            .await;
+            drop(_permit);
+            match res {
                 Ok(Ok(h)) => Some(h),
                 Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e),
                 Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         };
-        if let Err(e) = state
-            .device_mgr
-            .write()
-            .unwrap()
-            .set_admin_password_hash(new_hash)
         {
-            return json_err(StatusCode::BAD_REQUEST, &e);
+            let mut dev_mgr = state.device_mgr.write().unwrap();
+            if let Err(e) = dev_mgr.set_admin_password_hash(new_hash) {
+                return json_err(StatusCode::BAD_REQUEST, &e);
+            }
+            dev_mgr.revoke_vault_and_peer_access(ADMIN_ID);
         }
+        broadcast(
+            &state,
+            "peer",
+            json!({ "action": "revoked", "fromId": ADMIN_ID }),
+        );
         let msg = if ap.is_empty() {
             "Laptop Admin vault password cleared"
         } else {
@@ -788,7 +801,7 @@ pub(crate) async fn api_info(
         "sharedCategories": stats.shared_cats,
         "personalCategories": stats.personal_cats,
         "diskFree": disk_free,
-        "devices": get_device_stats(&state),
+        "devices": get_device_stats_for_viewer(&state, &caller.id, is_local),
         "primaryIp": primary_ip,
         "primaryUrl": primary_url,
         "localUrl": local_url,

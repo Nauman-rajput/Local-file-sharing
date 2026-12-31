@@ -1,13 +1,15 @@
 use crate::app::router::{serve_static, STATIC_ALLOWED_FILES};
 use crate::app::state::{AppState, ConnectedDevice};
 use crate::domains::auth::api::{
-    api_auth_cookie_consent, api_auth_login, api_auth_register, CookieConsentReq, LoginReq,
-    RegisterReq,
+    api_auth_cookie_consent, api_auth_lock_vault, api_auth_login, api_auth_register,
+    api_auth_unlock_vault, CookieConsentReq, LockVaultReq, LoginReq, RegisterReq, UnlockVaultReq,
 };
-use crate::domains::devices::api::get_device_stats;
+use crate::domains::devices::api::{get_device_stats, get_device_stats_for_viewer};
 use crate::domains::devices::models::ADMIN_ID;
 use crate::domains::devices::repository::{self as devices, DeviceManager};
-use crate::domains::file_transfer::api::{api_add_note, api_list_files, DirQuery, NoteReq};
+use crate::domains::file_transfer::api::{
+    api_add_note, api_list_files, api_share_files, DirQuery, NoteReq, ShareFilesReq,
+};
 use crate::domains::file_transfer::download::serve_file_range;
 use crate::domains::file_transfer::exchange::ExchangeTracker;
 use crate::domains::file_transfer::upload::{
@@ -15,7 +17,10 @@ use crate::domains::file_transfer::upload::{
 };
 use crate::domains::file_transfer::zip::{self as zip_stream, validate_zip32_limits, ZipEntry};
 use crate::domains::messaging::repository as messaging;
-use crate::domains::profiles::api::api_profile_avatar_serve;
+use crate::domains::profiles::api::{
+    api_profile_avatar_serve, api_profile_password, api_profile_update, PasswordChangeReq,
+    ProfileUpdateReq,
+};
 use crate::infrastructure::filesystem::safe_paths::resolve_scoped_path;
 use crate::infrastructure::filesystem::temp_uploads::{
     cleanup_orphaned_part_files, ActiveUploadTracker, MAX_ACTIVE_UPLOADS_PER_DEVICE,
@@ -84,6 +89,7 @@ fn make_test_state(tmp: &Path) -> AppState {
         upload_tracker: Arc::new(RwLock::new(ActiveUploadTracker::default())),
         metrics: Arc::new(Metrics::default()),
         stats_cache: Arc::new(RwLock::new(None)),
+        argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
     }
 }
 
@@ -826,7 +832,7 @@ async fn phase1_persistence_failure_propagates_and_rolls_back() {
     std::fs::create_dir_all(&dev_dir).unwrap();
     let mut dm = DeviceManager::load(dev_dir, "Host".to_string());
     assert!(dm
-        .register_device("Rollback Phone", "secret1", "192.168.1.9")
+        .register_device("Rollback Phone", "secret123", "192.168.1.9")
         .is_err());
     assert!(dm.list_registered().iter().all(|d| d.id == ADMIN_ID));
 
@@ -844,6 +850,7 @@ async fn phase1_cookie_only_auth_and_login_rate_limit_decoupled() {
         ConnectInfo(remote),
         HeaderMap::new(),
         Json(RegisterReq {
+            username: None,
             name: Some("Phone A".to_string()),
             password: Some("pass1234".to_string()),
             join_pin: None,
@@ -879,8 +886,11 @@ async fn phase1_cookie_only_auth_and_login_rate_limit_decoupled() {
             ConnectInfo(remote),
             HeaderMap::new(),
             Json(LoginReq {
+                identifier: None,
+                username: None,
                 device_id: Some(dev_id.clone()),
                 password: Some("pass1234".to_string()),
+                join_pin: None,
                 remember_cookies: None,
             }),
         )
@@ -1200,6 +1210,7 @@ async fn cookie_consent_persistent_session_survives_restart_and_ip_change() {
         ConnectInfo(remote_ip1),
         HeaderMap::new(),
         Json(RegisterReq {
+            username: None,
             name: Some("Cookie Phone".to_string()),
             password: Some("cookiepass".to_string()),
             join_pin: None,
@@ -1316,6 +1327,771 @@ async fn cookie_consent_persistent_session_survives_restart_and_ip_change() {
     assert!(reloaded_after_del
         .get_session(&raw_tok, "192.168.1.222")
         .is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn high_parallel_login_lockout_not_bypassed_and_constraints_enforced() {
+    let tmp = temp_test_dir("parallel_lockout");
+    let state = make_test_state(&tmp);
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)), 50120);
+
+    // 1. Short password (< 8 chars) rejected on registration
+    let short_resp = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(remote),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            username: None,
+            name: Some("ShortPw".to_string()),
+            password: Some("1234".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(short_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Register with valid >= 8 char password
+    let reg_resp = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(remote),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            username: None,
+            name: Some("Alice".to_string()),
+            password: Some("alicepass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+    let reg_bytes = axum::body::to_bytes(reg_resp.into_body(), 65536)
+        .await
+        .unwrap();
+    let reg_json: Value = serde_json::from_slice(&reg_bytes).unwrap();
+    let alice_id = reg_json["device"]["id"].as_str().unwrap().to_string();
+
+    // 3. Missing deviceId rejected on login and unlock-vault
+    let no_id_login = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(remote),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: None,
+            username: None,
+            device_id: None,
+            password: Some("alicepass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(no_id_login.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Enable Join PIN -> login without PIN or wrong PIN must fail, valid PIN succeeds
+    {
+        let mut sec = state.security.write().unwrap();
+        sec.policy.pin_enabled = true;
+        sec.pin = "654321".to_string();
+    }
+    let bad_pin_login = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(remote),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: None,
+            username: None,
+            device_id: Some(alice_id.clone()),
+            password: Some("alicepass1".to_string()),
+            join_pin: Some("000000".to_string()),
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(bad_pin_login.status(), StatusCode::UNAUTHORIZED);
+
+    // Clear that PIN typo and disable PIN to isolate parallel password lockout check
+    {
+        let mut sec = state.security.write().unwrap();
+        sec.clear_failed_attempts(&remote.ip().to_string());
+        sec.policy.pin_enabled = false;
+    }
+
+    // 5. Fire 20 parallel login requests (all wrong) against a fresh IP.
+    // Because slots are reserved atomically BEFORE Argon2, at most MAX_FAILED_ATTEMPTS (5)
+    // guesses can ever enter verification; the rest are rejected immediately with 429.
+    let atk_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 91)), 50121);
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let st = state.clone();
+        let aid = alice_id.clone();
+        handles.push(tokio::spawn(async move {
+            let pw = format!("wrong-guess-{:03}", i);
+            let resp = api_auth_login(
+                State(st),
+                ConnectInfo(atk_ip),
+                HeaderMap::new(),
+                Json(LoginReq {
+                    identifier: None,
+                    username: None,
+                    device_id: Some(aid),
+                    password: Some(pw),
+                    join_pin: None,
+                    remember_cookies: None,
+                }),
+            )
+            .await;
+            resp.status()
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut unauth_count = 0usize;
+    let mut too_many_count = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            StatusCode::OK => ok_count += 1,
+            StatusCode::UNAUTHORIZED => unauth_count += 1,
+            StatusCode::TOO_MANY_REQUESTS => too_many_count += 1,
+            other => panic!("unexpected status: {}", other),
+        }
+    }
+    assert_eq!(ok_count, 0);
+    assert!(
+        unauth_count < security::MAX_FAILED_ATTEMPTS as usize,
+        "expected fewer than {} 401 responses, got {} (429={})",
+        security::MAX_FAILED_ATTEMPTS,
+        unauth_count,
+        too_many_count
+    );
+    assert!(
+        too_many_count >= 15,
+        "expected parallel flood to hit 429 lockout, got {} 429s",
+        too_many_count
+    );
+
+    // Even the REAL password must now be locked out with 429!
+    let locked_real = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(atk_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: None,
+            username: None,
+            device_id: Some(alice_id),
+            password: Some("alicepass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(locked_real.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn high_password_change_revokes_other_users_vault_and_peer_grants() {
+    let tmp = temp_test_dir("pw_revoke_vaults");
+    let state = make_test_state(&tmp);
+    let alice_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51)), 51001);
+    let bob_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 52)), 51002);
+
+    let alice_reg = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(alice_ip),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            username: None,
+            name: Some("Alice".to_string()),
+            password: Some("alice-old-pw".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    let alice_cookie = alice_reg
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let alice_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(alice_reg.into_body(), 65536).await.unwrap())
+            .unwrap();
+    let alice_id = alice_json["device"]["id"].as_str().unwrap().to_string();
+    let mut alice_hdrs = HeaderMap::new();
+    alice_hdrs.insert(header::COOKIE, HeaderValue::from_str(&alice_cookie).unwrap());
+
+    let bob_reg = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            username: None,
+            name: Some("Bob".to_string()),
+            password: Some("bob-pass-123".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    let bob_cookie = bob_reg
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let bob_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(bob_reg.into_body(), 65536).await.unwrap())
+            .unwrap();
+    let bob_id = bob_json["device"]["id"].as_str().unwrap().to_string();
+    let mut bob_hdrs = HeaderMap::new();
+    bob_hdrs.insert(header::COOKIE, HeaderValue::from_str(&bob_cookie).unwrap());
+
+    // Bob unlocks Alice's vault + Admin unlocks Alice's vault + Bob-Alice peer grant
+    let unlock_resp = api_auth_unlock_vault(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        bob_hdrs.clone(),
+        Json(UnlockVaultReq {
+            identifier: None,
+            device_id: Some(alice_id.clone()),
+            password: Some("alice-old-pw".to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(unlock_resp.status(), StatusCode::OK);
+    {
+        let mut dm = state.device_mgr.write().unwrap();
+        dm.unlock_vault_for_admin(&alice_id);
+        dm.request_peer(&bob_id, "Bob", "192.168.1.52", &alice_id);
+        assert!(dm.respond_peer(&alice_id, &bob_id, true));
+    }
+
+    // Bob can read Alice's vault right now
+    let before = api_list_files(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        bob_hdrs.clone(),
+        Query(DirQuery {
+            scope: Some("vault".to_string()),
+            section: None,
+            vault_id: Some(alice_id.clone()),
+            owner_filter: None,
+            section_filter: None,
+            category: Some("all".to_string()),
+            dir: Some(String::new()),
+        }),
+    )
+    .await;
+    assert_eq!(before.status(), StatusCode::OK);
+
+    // Alice changes her password
+    let pw_resp = api_profile_password(
+        State(state.clone()),
+        ConnectInfo(alice_ip),
+        alice_hdrs,
+        Json(PasswordChangeReq {
+            current_password: Some("alice-old-pw".to_string()),
+            new_password: Some("alice-new-pw".to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(pw_resp.status(), StatusCode::OK);
+
+    // Bob MUST immediately get 403 on Alice's vault, Admin unlock cleared, peer grant revoked
+    let after = api_list_files(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        bob_hdrs,
+        Query(DirQuery {
+            scope: Some("vault".to_string()),
+            section: None,
+            vault_id: Some(alice_id.clone()),
+            owner_filter: None,
+            section_filter: None,
+            category: Some("all".to_string()),
+            dir: Some(String::new()),
+        }),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::FORBIDDEN);
+    assert!(!state
+        .device_mgr
+        .read()
+        .unwrap()
+        .admin_unlocked_vaults()
+        .contains(&alice_id));
+    assert!(!state
+        .device_mgr
+        .read()
+        .unwrap()
+        .has_peer_grant(&bob_id, &alice_id));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn high_device_stats_and_sse_hide_ips_and_connected_devices_for_non_admin() {
+    let tmp = temp_test_dir("device_stats_privacy");
+    let state = make_test_state(&tmp);
+
+    let alice = state
+        .device_mgr
+        .write()
+        .unwrap()
+        .register_device("Alice", "alicepass1", "192.168.1.10")
+        .unwrap();
+    let bob = state
+        .device_mgr
+        .write()
+        .unwrap()
+        .register_device("Bob", "bobpass123", "192.168.1.20")
+        .unwrap();
+    {
+        let mut live = state.devices.write().unwrap();
+        live.insert(
+            1,
+            ConnectedDevice {
+                id: alice.id.clone(),
+                ip: "192.168.1.10".to_string(),
+                name: "Alice".to_string(),
+                role: "device".to_string(),
+                is_local: false,
+                online: true,
+            },
+        );
+        live.insert(
+            2,
+            ConnectedDevice {
+                id: bob.id.clone(),
+                ip: "192.168.1.20".to_string(),
+                name: "Bob".to_string(),
+                role: "device".to_string(),
+                is_local: false,
+                online: true,
+            },
+        );
+    }
+
+    let admin_stats = get_device_stats_for_viewer(&state, ADMIN_ID, true);
+    assert_eq!(admin_stats["count"].as_u64(), Some(2));
+    assert_eq!(admin_stats["devices"].as_array().unwrap().len(), 2);
+
+    let bob_stats = get_device_stats_for_viewer(&state, &bob.id, false);
+    assert_eq!(bob_stats["count"].as_u64(), Some(0));
+    assert!(bob_stats["devices"].as_array().unwrap().is_empty());
+
+    // Even if Bob holds All-Storage grant, SSE `devices` event must NOT leak connected devices/IPs
+    let raw_ev = admin_stats.to_string();
+    assert_eq!(
+        filter_sse_event("devices", &raw_ev, &bob.id, false, true),
+        r#"{"count":0,"devices":[]}"#
+    );
+    assert_eq!(
+        filter_sse_event("devices", &raw_ev, ADMIN_ID, true, true),
+        raw_ev
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn own_vault_requires_account_password_and_share_copies_from_personal() {
+    let tmp = temp_test_dir("vault_pw_share");
+    let state = make_test_state(&tmp);
+    let user_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 66)), 52001);
+
+    let reg = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            username: None,
+            name: Some("VaultOwner".to_string()),
+            password: Some("ownerpass9".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(reg.status(), StatusCode::OK);
+    let cookie = reg
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let reg_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(reg.into_body(), 65536).await.unwrap())
+            .unwrap();
+    let uid = reg_json["device"]["id"].as_str().unwrap().to_string();
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+
+    // 1. Reading own Vault BEFORE unlocking must return 403 { vaultLocked: true }
+    let locked_resp = api_list_files(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        hdrs.clone(),
+        Query(DirQuery {
+            scope: Some("my_shared".to_string()),
+            section: None,
+            vault_id: None,
+            owner_filter: None,
+            section_filter: None,
+            category: Some("all".to_string()),
+            dir: Some(String::new()),
+        }),
+    )
+    .await;
+    assert_eq!(locked_resp.status(), StatusCode::FORBIDDEN);
+    let locked_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(locked_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(locked_json["vaultLocked"].as_bool(), Some(true));
+
+    // 2. Unlock own Vault with account password -> 200
+    let unlock = api_auth_unlock_vault(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        hdrs.clone(),
+        Json(UnlockVaultReq {
+            identifier: None,
+            device_id: Some(uid.clone()),
+            password: Some("ownerpass9".to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(unlock.status(), StatusCode::OK);
+
+    let unlocked_resp = api_list_files(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        hdrs.clone(),
+        Query(DirQuery {
+            scope: Some("my_shared".to_string()),
+            section: None,
+            vault_id: None,
+            owner_filter: None,
+            section_filter: None,
+            category: Some("all".to_string()),
+            dir: Some(String::new()),
+        }),
+    )
+    .await;
+    assert_eq!(unlocked_resp.status(), StatusCode::OK);
+
+    // 3. Lock own Vault -> 403 again
+    let lock = api_auth_lock_vault(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        hdrs.clone(),
+        Json(LockVaultReq {
+            device_id: Some(uid.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(lock.status(), StatusCode::OK);
+    let relocked_resp = api_list_files(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        hdrs.clone(),
+        Query(DirQuery {
+            scope: Some("my_shared".to_string()),
+            section: None,
+            vault_id: None,
+            owner_filter: None,
+            section_filter: None,
+            category: Some("all".to_string()),
+            dir: Some(String::new()),
+        }),
+    )
+    .await;
+    assert_eq!(relocked_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Write file in user's Personal dir and share it to "shared" LAN
+    let personal_doc = state
+        .devices_dir
+        .join(&uid)
+        .join("Personal")
+        .join("Documents")
+        .join("note.txt");
+    std::fs::create_dir_all(personal_doc.parent().unwrap()).unwrap();
+    std::fs::write(&personal_doc, b"hello shared world").unwrap();
+
+    let share_resp = api_share_files(
+        State(state.clone()),
+        ConnectInfo(user_ip),
+        hdrs,
+        Json(ShareFilesReq {
+            paths: vec![format!("Devices/{}/Personal/Documents/note.txt", uid)],
+            targets: vec!["shared".to_string()],
+        }),
+    )
+    .await;
+    assert_eq!(share_resp.status(), StatusCode::OK);
+    assert!(state.shared_dir.join("Documents").join("note.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn username_login_and_profile_update_rules() {
+    let tmp = temp_test_dir("username_login");
+    let state = make_test_state(&tmp);
+    let alice_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101)), 53001);
+    let bob_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 102)), 53002);
+
+    // 1. Reserved / invalid usernames rejected
+    for bad in ["admin", "LD-1234", "ab", "bad user!"] {
+        let r = api_auth_register(
+            State(state.clone()),
+            ConnectInfo(alice_ip),
+            HeaderMap::new(),
+            Json(RegisterReq {
+                name: Some("Bad".to_string()),
+                username: Some(bad.to_string()),
+                password: Some("validpass1".to_string()),
+                join_pin: None,
+                remember_cookies: None,
+            }),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {}", bad);
+    }
+
+    // 2. Register Alice with username "@Alice_01" -> normalized "alice_01"
+    let alice_reg = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(alice_ip),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            name: Some("Alice".to_string()),
+            username: Some("@Alice_01".to_string()),
+            password: Some("alicepass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(alice_reg.status(), StatusCode::OK);
+    let alice_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(alice_reg.into_body(), 65536).await.unwrap())
+            .unwrap();
+    let alice_id = alice_json["device"]["id"].as_str().unwrap().to_string();
+    assert_eq!(alice_json["device"]["username"].as_str(), Some("alice_01"));
+
+    // 3. Duplicate username rejected with 409 Conflict
+    let dup = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            name: Some("Dup".to_string()),
+            username: Some("ALICE_01".to_string()),
+            password: Some("otherpass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // 4. Alice MUST login with username (not Device ID)
+    let id_login = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(alice_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: Some(alice_id.clone()),
+            username: None,
+            device_id: None,
+            password: Some("alicepass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(id_login.status(), StatusCode::UNAUTHORIZED);
+    let id_err: Value =
+        serde_json::from_slice(&axum::body::to_bytes(id_login.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(id_err["usernameRequired"].as_bool(), Some(true));
+
+    let user_login = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(alice_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: Some("@ALICE_01".to_string()),
+            username: None,
+            device_id: None,
+            password: Some("alicepass1".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(user_login.status(), StatusCode::OK);
+
+    // 5. Register Bob WITHOUT username -> logs in with Device ID
+    let bob_reg = api_auth_register(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(RegisterReq {
+            name: Some("Bob".to_string()),
+            username: None,
+            password: Some("bobpass123".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(bob_reg.status(), StatusCode::OK);
+    let bob_cookie = bob_reg
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let bob_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(bob_reg.into_body(), 65536).await.unwrap())
+            .unwrap();
+    let bob_id = bob_json["device"]["id"].as_str().unwrap().to_string();
+    let mut bob_hdrs = HeaderMap::new();
+    bob_hdrs.insert(header::COOKIE, HeaderValue::from_str(&bob_cookie).unwrap());
+
+    let bob_id_login = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: Some(bob_id.clone()),
+            username: None,
+            device_id: None,
+            password: Some("bobpass123".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(bob_id_login.status(), StatusCode::OK);
+
+    // 6. Bob unlocks Alice's vault using Alice's username
+    let unlock = api_auth_unlock_vault(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        bob_hdrs.clone(),
+        Json(UnlockVaultReq {
+            identifier: Some("alice_01".to_string()),
+            device_id: None,
+            password: Some("alicepass1".to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(unlock.status(), StatusCode::OK);
+
+    // 7. Bob sets username in profile -> ID login blocked, username login works
+    let set_u = api_profile_update(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        bob_hdrs.clone(),
+        Json(ProfileUpdateReq {
+            name: None,
+            username: Some("bob.dev".to_string()),
+            bio: None,
+            device_model: None,
+        }),
+    )
+    .await;
+    assert_eq!(set_u.status(), StatusCode::OK);
+
+    let bob_id_blocked = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: Some(bob_id.clone()),
+            username: None,
+            device_id: None,
+            password: Some("bobpass123".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(bob_id_blocked.status(), StatusCode::UNAUTHORIZED);
+
+    let bob_user_ok = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: Some("bob.dev".to_string()),
+            username: None,
+            device_id: None,
+            password: Some("bobpass123".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(bob_user_ok.status(), StatusCode::OK);
+
+    // 8. Bob clears username -> ID login works again
+    let clear_u = api_profile_update(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        bob_hdrs,
+        Json(ProfileUpdateReq {
+            name: None,
+            username: Some(String::new()),
+            bio: None,
+            device_model: None,
+        }),
+    )
+    .await;
+    assert_eq!(clear_u.status(), StatusCode::OK);
+
+    let bob_id_again = api_auth_login(
+        State(state.clone()),
+        ConnectInfo(bob_ip),
+        HeaderMap::new(),
+        Json(LoginReq {
+            identifier: Some(bob_id),
+            username: None,
+            device_id: None,
+            password: Some("bobpass123".to_string()),
+            join_pin: None,
+            remember_cookies: None,
+        }),
+    )
+    .await;
+    assert_eq!(bob_id_again.status(), StatusCode::OK);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

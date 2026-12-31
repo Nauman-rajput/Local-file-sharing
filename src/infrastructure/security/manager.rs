@@ -48,6 +48,12 @@ pub struct FailedAttemptRecord {
     pub last: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptReservation {
+    Allowed { attempt_num: u32 },
+    Locked { lockout_secs: u64 },
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SecurityPolicy {
     #[serde(rename = "pinEnabled")]
@@ -213,6 +219,7 @@ impl SecurityManager {
 
     /// Checks combined `(ip, account)` lockout as well as the higher IP-wide brute-force ceiling
     /// so multiple legitimate users behind one NAT/router are not locked out by one account's typos.
+    #[allow(dead_code)]
     pub fn lockout_remaining_secs_for(&mut self, ip: &str, account: &str) -> Option<u64> {
         if let Some(rec) = self.ip_failed_attempts.get_mut(ip) {
             if let Some(secs) = Self::check_record_lockout(rec) {
@@ -312,9 +319,144 @@ impl SecurityManager {
         self.ip_failed_attempts.remove(ip);
     }
 
+    #[allow(dead_code)]
     pub fn clear_failed_attempts_for(&mut self, ip: &str, account: &str) {
         let key = Self::attempt_key(ip, account);
         self.failed_attempts.remove(&key);
+    }
+
+    /// Atomically checks lockout and reserves an auth attempt slot BEFORE expensive password
+    /// verification runs, preventing parallel brute-force requests from bypassing `MAX_FAILED_ATTEMPTS`.
+    pub fn check_and_reserve_attempt_for(&mut self, ip: &str, account: &str) -> AttemptReservation {
+        let now = Instant::now();
+        let key = Self::attempt_key(ip, account);
+
+        // 1. Check active lockouts first
+        if let Some(rec) = self.ip_failed_attempts.get_mut(ip) {
+            if let Some(secs) = Self::check_record_lockout(rec) {
+                return AttemptReservation::Locked { lockout_secs: secs };
+            }
+        }
+        if let Some(rec) = self.failed_attempts.get_mut(&key) {
+            if let Some(secs) = Self::check_record_lockout(rec) {
+                return AttemptReservation::Locked { lockout_secs: secs };
+            }
+        }
+
+        // 2. Get or create entries and reset stale records older than LOCKOUT_DURATION
+        let acct_entry = self
+            .failed_attempts
+            .entry(key)
+            .or_insert(FailedAttemptRecord {
+                count: 0,
+                locked_until: None,
+                last: now,
+            });
+        if acct_entry.last.elapsed() > LOCKOUT_DURATION {
+            acct_entry.count = 0;
+            acct_entry.locked_until = None;
+        }
+        if acct_entry.count >= MAX_FAILED_ATTEMPTS {
+            acct_entry.locked_until = Some(now + LOCKOUT_DURATION);
+            return AttemptReservation::Locked {
+                lockout_secs: LOCKOUT_DURATION.as_secs(),
+            };
+        }
+
+        let ip_entry =
+            self.ip_failed_attempts
+                .entry(ip.to_string())
+                .or_insert(FailedAttemptRecord {
+                    count: 0,
+                    locked_until: None,
+                    last: now,
+                });
+        if ip_entry.last.elapsed() > LOCKOUT_DURATION {
+            ip_entry.count = 0;
+            ip_entry.locked_until = None;
+        }
+        if ip_entry.count >= MAX_IP_FAILED_ATTEMPTS {
+            ip_entry.locked_until = Some(now + LOCKOUT_DURATION);
+            return AttemptReservation::Locked {
+                lockout_secs: LOCKOUT_DURATION.as_secs(),
+            };
+        }
+
+        // 3. Reserve slot atomically before yielding to Argon2
+        acct_entry.last = now;
+        acct_entry.count += 1;
+        let attempt_num = acct_entry.count;
+
+        ip_entry.last = now;
+        ip_entry.count += 1;
+
+        AttemptReservation::Allowed { attempt_num }
+    }
+
+    /// Finalizes a previously reserved attempt after password verification failed (does NOT double-count).
+    pub fn finalize_failed_attempt_for(&mut self, ip: &str, account: &str) -> (u32, Option<u64>) {
+        let now = Instant::now();
+        let key = Self::attempt_key(ip, account);
+
+        let (acct_count, acct_locked) = if let Some(acct_entry) = self.failed_attempts.get_mut(&key)
+        {
+            let locked = if acct_entry.count >= MAX_FAILED_ATTEMPTS {
+                acct_entry.locked_until = Some(now + LOCKOUT_DURATION);
+                Some(LOCKOUT_DURATION.as_secs())
+            } else {
+                None
+            };
+            (acct_entry.count, locked)
+        } else {
+            (0, None)
+        };
+
+        let ip_locked = if let Some(ip_entry) = self.ip_failed_attempts.get_mut(ip) {
+            if ip_entry.count >= MAX_IP_FAILED_ATTEMPTS {
+                ip_entry.locked_until = Some(now + LOCKOUT_DURATION);
+                Some(LOCKOUT_DURATION.as_secs())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let locked = ip_locked.or(acct_locked);
+        if let Some(secs) = locked {
+            self.log(
+                "danger",
+                ip,
+                "lockout",
+                &format!(
+                    "Locked out for {}s after {} failed auth attempts",
+                    secs, acct_count
+                ),
+            );
+            (acct_count, Some(secs))
+        } else {
+            self.log(
+                "warn",
+                ip,
+                "auth_failed",
+                &format!(
+                    "Incorrect password/PIN ({}/{})",
+                    acct_count, MAX_FAILED_ATTEMPTS
+                ),
+            );
+            (acct_count, None)
+        }
+    }
+
+    /// Refunds a single reserved attempt slot after successful verification without wiping prior failures.
+    pub fn refund_reserved_attempt_for(&mut self, ip: &str, account: &str) {
+        let key = Self::attempt_key(ip, account);
+        if let Some(acct_entry) = self.failed_attempts.get_mut(&key) {
+            acct_entry.count = acct_entry.count.saturating_sub(1);
+        }
+        if let Some(ip_entry) = self.ip_failed_attempts.get_mut(ip) {
+            ip_entry.count = ip_entry.count.saturating_sub(1);
+        }
     }
 
     #[allow(dead_code)]

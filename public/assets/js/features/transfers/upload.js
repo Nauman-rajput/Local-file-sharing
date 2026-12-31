@@ -5,12 +5,12 @@ const CHUNK_THRESHOLD = 8 * 1024 * 1024; // 8 MB
 const CHUNK_SIZE = 8 * 1024 * 1024;      // 8 MB per parallel chunk
 
 export function resolveEffectiveUploadTarget() {
-  const selected = state.uploadTarget || 'auto';
+  const selected = state.uploadTarget || 'personal';
   if (selected !== 'auto') return selected;
-  if (state.scope === 'personal') return 'personal';
   if (state.scope === 'my_shared') return 'my_shared';
+  if (state.scope === 'shared') return 'shared';
   if (state.scope === 'vault' && state.activeVaultId) return `vault:${state.activeVaultId}`;
-  return 'auto';
+  return 'personal';
 }
 
 export function enqueueFiles(fileItems) {
@@ -81,13 +81,20 @@ export function startUploadItem(item, maxStreams) {
     : uploadFileDirectStream(item);
 
   promise
-    .then(() => {
+    .then((uploadRes) => {
       if (!item.cancelled) {
         item.status = 'done';
         item.loaded = item.total;
-        const t = item.target || 'auto';
-        let destLabel = 'Laptop';
-        let destTab = (state.info && state.info.isLocal) ? 'shared' : 'received';
+        const t = item.target || 'personal';
+        if (t === 'personal' && uploadRes && uploadRes.path) {
+          state.pendingShareBatch.push({
+            path: uploadRes.path,
+            name: uploadRes.name || item.file.name,
+            size: uploadRes.size != null ? uploadRes.size : item.total,
+          });
+        }
+        let destLabel = 'Personal';
+        let destTab = 'personal';
         if (t === 'personal') { destLabel = 'Personal'; destTab = 'personal'; }
         else if (t === 'my_shared') { destLabel = 'My Vault'; destTab = 'my_shared'; }
         else if (t === 'received') { destLabel = 'Received'; destTab = 'received'; }
@@ -100,10 +107,6 @@ export function startUploadItem(item, maxStreams) {
           const vid = t.slice(6);
           destLabel = `${app.getDeviceNameById(vid)} Vault`;
           destTab = 'vault';
-        } else if (state.info && state.info.isLocal) {
-          destLabel = 'Shared'; destTab = 'shared';
-        } else {
-          destLabel = 'Received'; destTab = 'received';
         }
         app.pushNotification({
           type: 'send_ok',
@@ -132,6 +135,11 @@ export function startUploadItem(item, maxStreams) {
       state.activeWorkers = Math.max(0, state.activeWorkers - 1);
       renderUploadQueueFull();
       pumpUploadQueue();
+      const hasMore = state.uploads.some((u) => u.status === 'uploading' || u.status === 'queued');
+      if (state.activeWorkers === 0 && !hasMore && state.pendingShareBatch.length > 0) {
+        const batch = state.pendingShareBatch.splice(0, state.pendingShareBatch.length);
+        app.openShareUploadedModal(batch);
+      }
     });
 }
 
@@ -159,7 +167,11 @@ export function uploadFileDirectStream(item) {
 
     xhr.onload = () => {
       item.xhrs.delete(xhr);
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        let data = null;
+        try { data = JSON.parse(xhr.responseText || 'null'); } catch (_) {}
+        resolve(data);
+      }
       else if (xhr.status === 401) reject(new Error('PIN required'));
       else reject(new Error(`HTTP ${xhr.status}`));
     };
@@ -263,7 +275,7 @@ export async function uploadFileChunkedTurbo(item, concurrency) {
   try {
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
     if (item.cancelled) throw new Error('Cancelled');
-    await app.apiFetch('/api/upload/complete', {
+    return await app.apiFetch('/api/upload/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ uploadId: item.uploadId }),

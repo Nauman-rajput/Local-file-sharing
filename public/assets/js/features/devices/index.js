@@ -41,19 +41,21 @@ export function updateIdentityUI() {
 }
 
 export function renderUnlockedVaultTabs() {
-  const vaults = state.unlockedVaults || [];
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const otherVaults = (state.unlockedVaults || []).filter((vid) => vid !== myId);
   const tabBtn = $('tabBtnVaults');
   const badge = $('vaultsCountBadge');
-  // Keep Vaults nav item always visible in the sidebar
+  // Keep Other Vaults nav item always visible in the sidebar
   tabBtn.classList.remove('hidden');
-  badge.textContent = String(vaults.length);
+  badge.textContent = String(otherVaults.length);
   renderUnlockedVaultsBar();
   app.renderHomeQuickCards();
 }
 
 export function renderUnlockedVaultsBar() {
   const bar = $('unlockedVaultsBar');
-  const vaults = state.unlockedVaults || [];
+  const myId = state.me && state.me.id ? state.me.id : '';
+  const vaults = (state.unlockedVaults || []).filter((vid) => vid !== myId);
   if (state.activeTab !== 'vault') {
     bar.classList.add('hidden');
     bar.innerHTML = '';
@@ -62,8 +64,8 @@ export function renderUnlockedVaultsBar() {
   if (vaults.length === 0) {
     bar.classList.remove('hidden');
     bar.innerHTML =
-      `<span class="muted small-text">No vaults unlocked yet. Unlock any Device ID with its password.</span>` +
-      `<button type="button" class="btn btn-xs btn-primary" id="btnBarUnlockVault">🔑 Unlock Vault</button>`;
+      `<span class="muted small-text">No other vaults unlocked yet. Unlock another Device ID with its ID &amp; password.</span>` +
+      `<button type="button" class="btn btn-xs btn-primary" id="btnBarUnlockVault">🔑 Unlock Other Vault</button>`;
     const ub = document.getElementById('btnBarUnlockVault');
     if (ub) ub.addEventListener('click', () => openUnlockVaultModal(''));
     return;
@@ -73,7 +75,7 @@ export function renderUnlockedVaultsBar() {
   }
   bar.classList.remove('hidden');
   bar.innerHTML =
-    `<span class="muted small-text" style="font-weight:700;">🔑 Unlocked Vaults:</span>` +
+    `<span class="muted small-text" style="font-weight:700;">🔑 Other Unlocked Vaults:</span>` +
     vaults.map((vid) => {
       const name = app.getDeviceNameById(vid);
       const label = name && name !== vid ? `${vid} (${name})` : vid;
@@ -369,8 +371,8 @@ export function openVaultTab(vaultId) {
 }
 
 export function focusUploadForTarget(target) {
-  if (state.activeTab === 'clipboard' || state.activeTab === 'admin_monitor' || state.scope === 'user_files') {
-    app.switchMainTab('received');
+  if (state.activeTab === 'clipboard' || state.activeTab === 'admin_monitor' || state.scope === 'user_files' || state.scope === 'received' || state.scope === 'my_received') {
+    app.switchMainTab('personal');
   }
   state.uploadTarget = target;
   app.renderUploadTargetOptions();
@@ -397,17 +399,29 @@ export function updateActiveUrlUI(url) {
 
 export function updateDevicesUI(stats) {
   if (!stats) return;
+  const isLocal = Boolean(state.info && state.info.isLocal);
+  const box = $('connectedDevicesList');
+  if (!isLocal) {
+    $('deviceCountLabel').textContent = 'Connected to LocalDrop';
+    if (box) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+    }
+    return;
+  }
   const count = stats.count || 1;
   $('deviceCountLabel').textContent = `${count} ${count === 1 ? 'device' : 'devices'} connected`;
-  const box = $('connectedDevicesList');
-  if (stats.devices && stats.devices.length > 0) {
-    box.innerHTML =
-      `<div class="muted" style="margin-bottom:4px">Active devices on LAN:</div>` +
-      stats.devices
-        .map((d) => `<div class="device-pill"><span>${app.escapeHtml(d.name)}</span><span class="muted">${app.escapeHtml(d.ip)}</span></div>`)
-        .join('');
-  } else {
-    box.innerHTML = '';
+  if (box) {
+    box.classList.remove('hidden');
+    if (stats.devices && stats.devices.length > 0) {
+      box.innerHTML =
+        `<div class="muted" style="margin-bottom:4px">Active devices on LAN:</div>` +
+        stats.devices
+          .map((d) => `<div class="device-pill"><span>${app.escapeHtml(d.name)}</span><span class="muted">${app.escapeHtml(d.ip)}</span></div>`)
+          .join('');
+    } else {
+      box.innerHTML = '';
+    }
   }
 }
 

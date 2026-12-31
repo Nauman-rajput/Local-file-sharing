@@ -31,6 +31,19 @@ pub(crate) fn get_device_stats(state: &AppState) -> Value {
     json!({ "count": count, "devices": list })
 }
 
+/// Viewer-scoped connected devices list: only the host Admin sees connected devices and their IPs.
+pub(crate) fn get_device_stats_for_viewer(
+    state: &AppState,
+    _viewer_id: &str,
+    viewer_is_admin: bool,
+) -> Value {
+    if viewer_is_admin {
+        get_device_stats(state)
+    } else {
+        json!({ "count": 0, "devices": [] })
+    }
+}
+
 pub(crate) async fn api_peers(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -55,22 +68,22 @@ pub(crate) async fn api_peers(
     let mut online: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    // Always include ADMIN as online
-    seen_ids.insert(ADMIN_ID.to_string());
-    online.push(json!({
-        "id": ADMIN_ID,
-        "name": admin_dev.name,
-        "role": "admin",
-        "ip": "127.0.0.1",
-        "isLocal": true,
-        "online": true,
-        "bio": admin_dev.bio,
-        "deviceModel": admin_dev.device_model,
-        "hasAvatar": !admin_dev.avatar_ext.is_empty(),
-        "avatarUrl": format!("/api/profile/{}/avatar", ADMIN_ID),
-    }));
+    if caller.is_local {
+        // Always include ADMIN as online (Admin-only view)
+        seen_ids.insert(ADMIN_ID.to_string());
+        online.push(json!({
+            "id": ADMIN_ID,
+            "name": admin_dev.name,
+            "role": "admin",
+            "ip": "127.0.0.1",
+            "isLocal": true,
+            "online": true,
+            "bio": admin_dev.bio,
+            "deviceModel": admin_dev.device_model,
+            "hasAvatar": admin_dev.has_avatar(),
+            "avatarUrl": format!("/api/profile/{}/avatar", ADMIN_ID),
+        }));
 
-    {
         let map = state.devices.read().unwrap();
         let dev_mgr = state.device_mgr.read().unwrap();
         for d in map.values() {
@@ -80,14 +93,17 @@ pub(crate) async fn api_peers(
             if seen_ids.insert(d.id.clone()) {
                 let reg = dev_mgr.get_device(&d.id);
                 let (bio, device_model, has_avatar, disp_name) = match reg {
-                    Some(r) => (r.bio, r.device_model, !r.avatar_ext.is_empty(), r.name),
+                    Some(r) => {
+                        let has_av = r.has_avatar();
+                        (r.bio, r.device_model, has_av, r.name)
+                    }
                     None => (String::new(), String::new(), false, d.name.clone()),
                 };
                 online.push(json!({
                     "id": d.id,
                     "name": disp_name,
                     "role": d.role,
-                    "ip": if caller.is_local || d.id == caller.id { d.ip.as_str() } else { "" },
+                    "ip": d.ip.as_str(),
                     "isLocal": d.is_local,
                     "online": true,
                     "bio": bio,
@@ -102,10 +118,11 @@ pub(crate) async fn api_peers(
     let registered: Vec<Value> = registered_raw
         .into_iter()
         .map(|d| {
-            let is_on = seen_ids.contains(&d.id);
+            let is_on = caller.is_local && seen_ids.contains(&d.id);
             let show_ip = caller.is_local || d.id == caller.id;
             json!({
                 "id": d.id,
+                "username": d.username,
                 "name": d.name,
                 "role": d.role,
                 "createdAt": d.created_at,
